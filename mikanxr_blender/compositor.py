@@ -12,8 +12,9 @@ def build_plate_composite(scene, clip):
 
     With the Shadow Catcher pass on, the render's own alpha carries no shadow: the shadow
     arrives in the pass, as a colour to multiply the plate by. Where a catcher hides the
-    character the render's alpha is 0, so the plate shows through. The node group is the
-    scene's own, for the user to grow.
+    character the render's alpha is 0, so the plate shows through. The plate is scaled to
+    the render's size, since a clip arrives at its own size and the render follows the
+    scene's resolution percentage. The node group is the scene's own, for the user to grow.
     """
     scene.view_layers[0].cycles.use_pass_shadow_catcher = True
 
@@ -23,8 +24,14 @@ def build_plate_composite(scene, clip):
     links = group.links
 
     plate = nodes.new("CompositorNodeMovieClip")
-    plate.location = (-600, 200)
+    plate.location = (-800, 200)
     plate.clip = clip
+
+    sized = nodes.new("CompositorNodeScale")
+    sized.location = (-600, 200)
+    sized.label = "Plate At Render Size"
+    sized.inputs["Type"].default_value = "Render Size"
+    sized.inputs["Frame Type"].default_value = "Stretch"
 
     render = nodes.new("CompositorNodeRLayers")
     render.location = (-600, -200)
@@ -50,7 +57,8 @@ def build_plate_composite(scene, clip):
     viewer = nodes.new("CompositorNodeViewer")
     viewer.location = (300, -200)
 
-    links.new(plate.outputs["Image"], plate_in)
+    links.new(plate.outputs["Image"], sized.inputs["Image"])
+    links.new(sized.outputs["Image"], plate_in)
     links.new(render.outputs["Shadow Catcher"], shadow_in)
     links.new(result, over.inputs["Background"])
     links.new(render.outputs["Image"], over.inputs["Foreground"])
