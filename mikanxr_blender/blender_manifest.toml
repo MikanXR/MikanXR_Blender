@@ -1,0 +1,15 @@
+schema_version = "1.0.0"
+
+id = "mikanxr_blender"
+version = "0.1.0"
+name = "MikanXR"
+tagline = "Import a tracked shot exported by the MikanXR editor"
+maintainer = "MikanXR"
+type = "add-on"
+
+blender_version_min = "5.0.0"
+
+license = ["SPDX:MIT"]
+
+[permissions]
+files = "Read the shot folder: the plate movie, camera track, meshes and lighting"

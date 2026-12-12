@@ -1,0 +1,242 @@
+"""Writes a small shot folder with known contents, for the tests.
+
+Pure Python. The plate is not a real movie: the import warns and carries on without one.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import struct
+from pathlib import Path
+
+IMAGE_WIDTH = 1920
+IMAGE_HEIGHT = 1440
+FRAME_COUNT = 5
+FRAME_PERIOD_US = 33333
+
+# A floor quad in the mesh's own space, Mikan axes (+Y up)
+QUAD_VERTICES = [(-0.5, 0.0, -0.5), (0.5, 0.0, -0.5), (0.5, 0.0, 0.5), (-0.5, 0.0, 0.5)]
+QUAD_INDICES = [0, 2, 1, 0, 3, 2]
+
+ENVIRONMENT_WIDTH = 128
+ENVIRONMENT_HEIGHT = 64
+
+
+def _normalize(v):
+    length = math.sqrt(sum(c * c for c in v))
+    return tuple(c / length for c in v)
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def look_at_camera_to_world(eye, target):
+    """A Mikan camera-to-world matrix: the camera looks down its -Z with +Y up."""
+    forward = _normalize(tuple(t - e for t, e in zip(target, eye)))
+    right = _normalize(_cross(forward, (0.0, 1.0, 0.0)))
+    up = _cross(right, forward)
+    back = tuple(-c for c in forward)
+    return [
+        [right[0], up[0], back[0], eye[0]],
+        [right[1], up[1], back[1], eye[1]],
+        [right[2], up[2], back[2], eye[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def mesh_local_to_world():
+    """A turn about +Y and a move, so a wrong conjugation shows."""
+    angle = math.radians(30.0)
+    c, s = math.cos(angle), math.sin(angle)
+    return [
+        [c, 0.0, s, 0.2],
+        [0.0, 1.0, 0.0, 0.75],
+        [-s, 0.0, c, -0.4],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def camera_frames():
+    frames = []
+    for index in range(FRAME_COUNT):
+        angle = math.radians(-20.0 + 10.0 * index)
+        eye = (2.0 * math.sin(angle) + 0.2, 1.6 + 0.05 * index, 2.0 * math.cos(angle) - 0.4)
+        frames.append(
+            {
+                "time_us": index * FRAME_PERIOD_US,
+                "capture_timestamp_us": 1000000 + index * FRAME_PERIOD_US,
+                "matrix": look_at_camera_to_world(eye, (0.2, 0.75, -0.4)),
+                # Off centre and not square, and drifting, so every intrinsic is exercised
+                "fx": 1450.1 + index,
+                "fy": (1450.1 + index) * 1.02,
+                "cx": 975.5 - 2.0 * index,
+                "cy": 700.25 + 3.0 * index,
+            }
+        )
+    return frames
+
+
+def _flatten(matrix):
+    return [value for row in matrix for value in row]
+
+
+def _write_glb(path: Path):
+    positions = b"".join(struct.pack("<3f", *v) for v in QUAD_VERTICES)
+    indices = struct.pack(f"<{len(QUAD_INDICES)}H", *QUAD_INDICES)
+    indices += b"\x00" * ((4 - len(indices) % 4) % 4)
+    binary = positions + indices
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "quad"}],
+        "meshes": [{"name": "quad", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": len(binary)}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(positions), "target": 34962},
+            {"buffer": 0, "byteOffset": len(positions), "byteLength": len(QUAD_INDICES) * 2, "target": 34963},
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": len(QUAD_VERTICES),
+                "type": "VEC3",
+                "min": [-0.5, 0.0, -0.5],
+                "max": [0.5, 0.0, 0.5],
+            },
+            {"bufferView": 1, "componentType": 5123, "count": len(QUAD_INDICES), "type": "SCALAR"},
+        ],
+    }
+    text = json.dumps(document).encode("utf-8")
+    text += b" " * ((4 - len(text) % 4) % 4)
+    total = 12 + 8 + len(text) + 8 + len(binary)
+    with open(path, "wb") as handle:
+        handle.write(struct.pack("<III", 0x46546C67, 2, total))
+        handle.write(struct.pack("<II", len(text), 0x4E4F534A))
+        handle.write(text)
+        handle.write(struct.pack("<II", len(binary), 0x004E4942))
+        handle.write(binary)
+
+
+def environment_direction(u, v):
+    """The Mikan world direction a lat-long pixel centre looks along."""
+    phi = (u - 0.5) * 2.0 * math.pi
+    theta = v * math.pi
+    return (math.sin(theta) * math.sin(phi), math.cos(theta), -math.sin(theta) * math.cos(phi))
+
+
+def environment_color(direction):
+    """Red toward +X, green toward +Y, blue toward -Z, dark elsewhere."""
+    x, y, z = direction
+    if x > 0.9:
+        return (1.0, 0.0, 0.0)
+    if y > 0.9:
+        return (0.0, 1.0, 0.0)
+    if z < -0.9:
+        return (0.0, 0.0, 1.0)
+    return (0.01, 0.01, 0.01)
+
+
+def _rgbe(color):
+    largest = max(color)
+    if largest < 1.0e-32:
+        return bytes((0, 0, 0, 0))
+    mantissa, exponent = math.frexp(largest)
+    scale = mantissa * 256.0 / largest
+    return bytes((int(color[0] * scale), int(color[1] * scale), int(color[2] * scale), exponent + 128))
+
+
+def _write_environment(path: Path):
+    with open(path, "wb") as handle:
+        handle.write(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n")
+        handle.write(f"-Y {ENVIRONMENT_HEIGHT} +X {ENVIRONMENT_WIDTH}\n".encode("ascii"))
+        for row in range(ENVIRONMENT_HEIGHT):
+            v = (row + 0.5) / ENVIRONMENT_HEIGHT
+            for column in range(ENVIRONMENT_WIDTH):
+                u = (column + 0.5) / ENVIRONMENT_WIDTH
+                handle.write(_rgbe(environment_color(environment_direction(u, v))))
+
+
+def write_synthetic_shot(folder, with_lighting=True) -> Path:
+    folder = Path(folder)
+    (folder / "meshes").mkdir(parents=True, exist_ok=True)
+
+    (folder / "plate.mp4").write_bytes(b"not a movie")
+    _write_glb(folder / "meshes" / "table.glb")
+
+    frames = camera_frames()
+    track = {
+        "format": "mikan-pose-track",
+        "version": 1,
+        "session_id": "0123456789abcdef0123456789abcdef",
+        "image_width": IMAGE_WIDTH,
+        "image_height": IMAGE_HEIGHT,
+        "first_capture_timestamp_us": frames[0]["capture_timestamp_us"],
+        "frames": [
+            {
+                "time_us": f["time_us"],
+                "capture_timestamp_us": f["capture_timestamp_us"],
+                "transform": _flatten(f["matrix"]),
+                "fx": f["fx"],
+                "fy": f["fy"],
+                "cx": f["cx"],
+                "cy": f["cy"],
+            }
+            for f in frames
+        ],
+    }
+    (folder / "camera.json").write_text(json.dumps(track), encoding="utf-8")
+
+    manifest = {
+        "format": "mikan-shot",
+        "version": 1,
+        "producer": "synthetic",
+        "created_utc": "2026-12-12T00:00:00Z",
+        "source": {"capture": "take_synthetic.trackcamera", "session_id": track["session_id"]},
+        "space": {"up": "+Y", "forward": "-Z", "handedness": "right", "units": "meters"},
+        "image_width": IMAGE_WIDTH,
+        "image_height": IMAGE_HEIGHT,
+        "frame_count": FRAME_COUNT,
+        "frame_rate": 1.0e6 / FRAME_PERIOD_US,
+        "duration_us": frames[-1]["time_us"],
+        "plate": "plate.mp4",
+        "camera": "camera.json",
+        "meshes": [
+            {
+                "name": "Table",
+                "file": "meshes/table.glb",
+                "transform": _flatten(mesh_local_to_world()),
+                "client_holdout": True,
+            }
+        ],
+    }
+
+    if with_lighting:
+        lighting = {
+            "format": "mikan-shot-lighting",
+            "version": 1,
+            "space": "stage",
+            "sh_coefficients": [0.5] * 27,
+            "directionality": 0.6,
+            "key_light_direction": [0.0, 1.0, 0.0],
+            "key_light_direction_world": [0.0, 1.0, 0.0],
+            "stage_to_world": _flatten([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]),
+        }
+        (folder / "lighting.json").write_text(json.dumps(lighting), encoding="utf-8")
+        _write_environment(folder / "environment.hdr")
+        manifest["lighting"] = "lighting.json"
+        manifest["environment"] = {
+            "file": "environment.hdr",
+            "projection": "equirectangular",
+            "width": ENVIRONMENT_WIDTH,
+            "height": ENVIRONMENT_HEIGHT,
+            "center": "-Z",
+            "right": "+X",
+            "top": "+Y",
+        }
+
+    (folder / "shot.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return folder
