@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,7 +17,12 @@ SHOT_FORMAT = "mikan-shot"
 SHOT_VERSION = 1
 POSE_TRACK_FORMAT = "mikan-pose-track"
 LIGHTING_FORMAT = "mikan-shot-lighting"
+AVATARS_FORMAT = "mikan-shot-avatars"
+AVATARS_BINARY_NAME = "avatars.bin"
 MANIFEST_NAME = "shot.json"
+
+# A joint pose on disk: the rotation quaternion (x, y, z, w), then the translation (x, y, z)
+JOINT_POSE_FLOATS = 7
 
 Matrix = list  # 4 rows of 4 floats
 
@@ -58,6 +64,32 @@ class ShotEnvironment:
 
 
 @dataclass
+class AvatarRecord:
+    time_us: int
+    # Model space to Mikan world
+    root_to_world: Matrix
+    # One (qx, qy, qz, qw, tx, ty, tz) per joint, in model space
+    joint_poses: list
+    # One per morph target, in the order of the avatar's morph_target_names
+    morph_weights: list
+
+
+@dataclass
+class ShotAvatar:
+    name: str
+    client_id: str
+    model_sha256: str
+    # None when the take holds no model file for the avatar
+    model_path: Path | None
+    joint_names: list
+    joint_parents: list
+    # One (qx, qy, qz, qw, tx, ty, tz) per joint, in model space
+    rest_pose: list
+    morph_target_names: list
+    records: list = field(default_factory=list)
+
+
+@dataclass
 class Shot:
     folder: Path
     producer: str
@@ -71,6 +103,7 @@ class Shot:
     meshes: list = field(default_factory=list)
     lighting: ShotLighting | None = None
     environment: ShotEnvironment | None = None
+    avatars: list = field(default_factory=list)
 
     @property
     def frame_count(self) -> int:
@@ -158,6 +191,142 @@ def load_camera_track(path: Path) -> list:
     return frames
 
 
+def avatar_record_size(joint_count: int, morph_count: int) -> int:
+    """Bytes in one avatars.bin record: the time, the root, the joint poses, the morph weights."""
+    return 8 + 4 * (16 + JOINT_POSE_FLOATS * joint_count + morph_count)
+
+
+def _string_list(entry: dict, key: str, label: str) -> list:
+    values = entry.get(key, [])
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        raise ShotError(f"{label} '{key}' is not a list of names.")
+    return list(values)
+
+
+def _number_list(entry: dict, key: str, label: str) -> list:
+    values = entry.get(key, [])
+    if not isinstance(values, list):
+        raise ShotError(f"{label} '{key}' is not a list.")
+    try:
+        return [float(v) for v in values]
+    except (TypeError, ValueError):
+        raise ShotError(f"{label} '{key}' holds a value that is not a number.") from None
+
+
+def _non_negative_int(entry: dict, key: str, label: str) -> int:
+    value = entry.get(key)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ShotError(f"{label} has no valid '{key}'.")
+    return value
+
+
+def _joint_poses(flat: list, joint_count: int) -> list:
+    return [tuple(flat[i * JOINT_POSE_FLOATS : (i + 1) * JOINT_POSE_FLOATS]) for i in range(joint_count)]
+
+
+def _read_avatar_entry(folder: Path, entry, index: int, file_name: str):
+    """One avatar of avatars.json, and where its records sit in avatars.bin."""
+    label = f"{file_name} avatar {index}"
+    if not isinstance(entry, dict):
+        raise ShotError(f"{label} is malformed.")
+
+    joint_names = _string_list(entry, "joint_names", label)
+    joint_count = len(joint_names)
+    parents = entry.get("joint_parents", [])
+    if not isinstance(parents, list) or not all(isinstance(p, int) and not isinstance(p, bool) for p in parents):
+        raise ShotError(f"{label} 'joint_parents' is not a list of indices.")
+    if len(parents) != joint_count:
+        raise ShotError(f"{label} has {joint_count} joint names and {len(parents)} joint parents.")
+    for joint, parent in enumerate(parents):
+        if parent < -1 or parent >= joint_count or parent == joint:
+            raise ShotError(f"{label} joint {joint} names parent {parent}, which is not a joint.")
+
+    rest = _number_list(entry, "rest_pose", label)
+    if len(rest) != JOINT_POSE_FLOATS * joint_count:
+        raise ShotError(
+            f"{label} has {len(rest)} rest pose values for {joint_count} joints, "
+            f"which need {JOINT_POSE_FLOATS * joint_count}."
+        )
+
+    model = entry.get("model")
+    avatar = ShotAvatar(
+        name=str(entry.get("name") or f"Avatar {index}"),
+        client_id=str(entry.get("client_id", "")),
+        model_sha256=str(entry.get("model_sha256", "")),
+        model_path=None if model is None else _member_path(folder, model, file_name),
+        joint_names=joint_names,
+        joint_parents=list(parents),
+        rest_pose=_joint_poses(rest, joint_count),
+        morph_target_names=_string_list(entry, "morph_target_names", label),
+    )
+    record_count = _non_negative_int(entry, "record_count", label)
+    record_offset = _non_negative_int(entry, "record_offset", label)
+    return avatar, record_count, record_offset
+
+
+def _read_avatar_records(avatar: ShotAvatar, data: bytes, record_count: int, record_offset: int, label: str):
+    joint_count = len(avatar.joint_names)
+    morph_count = len(avatar.morph_target_names)
+    size = avatar_record_size(joint_count, morph_count)
+    end = record_offset + size * record_count
+    if end > len(data):
+        raise ShotError(
+            f"{AVATARS_BINARY_NAME} is {len(data)} bytes, and {label} needs {record_count} records of "
+            f"{size} bytes from byte {record_offset}. The file is short."
+        )
+
+    record_format = struct.Struct(f"<q{16 + JOINT_POSE_FLOATS * joint_count + morph_count}f")
+    joints_end = 17 + JOINT_POSE_FLOATS * joint_count
+    previous_time = None
+    for values in record_format.iter_unpack(data[record_offset:end]):
+        time_us = values[0]
+        if previous_time is not None and time_us < previous_time:
+            raise ShotError(f"{label} has records out of time order.")
+        previous_time = time_us
+        avatar.records.append(
+            AvatarRecord(
+                time_us=time_us,
+                root_to_world=matrix_from_row_major(list(values[1:17])),
+                joint_poses=_joint_poses(values[17:joints_end], joint_count),
+                morph_weights=list(values[joints_end:]),
+            )
+        )
+    return end
+
+
+def load_avatars(folder: Path, relative: str) -> list:
+    """The avatars that avatars.json names, with their records from avatars.bin."""
+    table_path = _member_path(folder, relative, MANIFEST_NAME)
+    table = _read_json(table_path)
+    _check_format(table, AVATARS_FORMAT, 1, table_path.name)
+    entries = _require(table, "avatars", table_path.name)
+    if not isinstance(entries, list):
+        raise ShotError(f"{table_path.name} 'avatars' is not a list.")
+
+    binary_path = _member_path(folder, AVATARS_BINARY_NAME, table_path.name)
+    try:
+        data = binary_path.read_bytes()
+    except OSError as error:
+        raise ShotError(f"{AVATARS_BINARY_NAME} could not be read: {error}") from None
+
+    avatars = []
+    blocks = []
+    for index, entry in enumerate(entries):
+        label = f"{table_path.name} avatar {index}"
+        avatar, record_count, record_offset = _read_avatar_entry(folder, entry, index, table_path.name)
+        end = _read_avatar_records(avatar, data, record_count, record_offset, label)
+        if record_count:
+            blocks.append((record_offset, end, label))
+        avatars.append(avatar)
+
+    # Each avatar's records are a block of their own
+    blocks.sort()
+    for (_, first_end, first_label), (second_start, _, second_label) in zip(blocks, blocks[1:]):
+        if second_start < first_end:
+            raise ShotError(f"{first_label} and {second_label} share bytes of {AVATARS_BINARY_NAME}.")
+    return avatars
+
+
 def resolve_shot_folder(path) -> Path:
     """Accepts the folder or its shot.json."""
     path = Path(path)
@@ -230,6 +399,9 @@ def load_shot(path) -> Shot:
             height=int(environment.get("height", 0)),
         )
 
+    if "avatars" in manifest:
+        shot.avatars = load_avatars(folder, manifest["avatars"])
+
     return shot
 
 
@@ -276,12 +448,33 @@ def records_by_frame(shot: Shot, plate_rate: float = 0.0) -> list:
     Blender holds a plate frame until the next one is due, so a frame between two records
     belongs to the earlier record. Two records due on one frame leave the later one in view.
     """
+    held = _hold_by_frame(frame_numbers(shot, plate_rate), shot.frames, first_frame=1)
+    return [record for _, record in held]
+
+
+def _hold_by_frame(numbers: list, records: list, first_frame: int) -> list:
+    """(frame, record) for every frame from first_frame to the last record's, each holding the
+    latest record due on or before it."""
     first = {}
-    for number, frame in zip(frame_numbers(shot, plate_rate), shot.frames):
-        first[number] = frame
-    records = []
-    current = shot.frames[0]
-    for number in range(1, max(first) + 1):
+    for number, record in zip(numbers, records):
+        first[number] = record
+    held = []
+    current = records[0]
+    for number in range(first_frame, max(first) + 1):
         current = first.get(number, current)
-        records.append(current)
-    return records
+        held.append((number, current))
+    return held
+
+
+def avatar_records_by_frame(shot: Shot, avatar: ShotAvatar, plate_rate: float = 0.0) -> list:
+    """(frame, record) for every Blender frame from the avatar's first record to its last.
+
+    An avatar record carries the time of the camera record it was joined to, so it goes to
+    the frame that camera record goes to, and a frame on which the plate repeats holds it as
+    the camera holds its pose.
+    """
+    if not avatar.records:
+        return []
+    rate = plate_rate if plate_rate > 0.0 else nominal_frame_rate(shot)
+    numbers = [first_frame_showing(record.time_us, rate) for record in avatar.records]
+    return _hold_by_frame(numbers, avatar.records, first_frame=min(numbers))

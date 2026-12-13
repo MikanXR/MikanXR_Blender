@@ -8,6 +8,7 @@ place that turns pinhole intrinsics into Blender camera settings.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 # Blender (x, y, z) = Mikan (x, -z, y). Blender's glTF importer applies the same change to
 # the vertices of a mesh it imports.
@@ -131,6 +132,188 @@ def quaternion_from_matrix(m):
         return ((m[0][2] - m[2][0]) / s, (m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s)
     s = math.sqrt(1.0 + m[2][2] - m[0][0] - m[1][1]) * 2.0
     return ((m[1][0] - m[0][1]) / s, (m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s)
+
+
+IDENTITY = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+]
+
+# An avatar's model space is the recording client's: the glTF frame (+Y up, right handed)
+# with the model facing -Z. A VRM 1.0 file faces +Z and the client has turned it half about
+# +Y. A VRM 0.x file already faces -Z. The VRM add-on imports through the glTF importer,
+# which places the file in Blender as MIKAN_TO_BLENDER does, and then turns a VRM 0.x
+# armature half about Blender's +Z, so both versions face Blender's -Y. Turning the client's
+# half about +Y back out (a VRM 1.0 file) is the same as that half turn about +Z after the
+# axis change (a VRM 0.x file), so for both the imported scene is:
+#   Blender (x, y, z) = model (-x, z, y)
+MODEL_TO_IMPORTED = [
+    [-1.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+]
+
+
+def inverse(m):
+    """The inverse of an affine 4x4 matrix whose bottom row is (0, 0, 0, 1)."""
+    a, b, c = m[0][0], m[0][1], m[0][2]
+    d, e, f = m[1][0], m[1][1], m[1][2]
+    g, h, i = m[2][0], m[2][1], m[2][2]
+    co_a, co_b, co_c = e * i - f * h, f * g - d * i, d * h - e * g
+    determinant = a * co_a + b * co_b + c * co_c
+    if abs(determinant) < 1.0e-12:
+        raise ValueError("The matrix has no inverse.")
+    s = 1.0 / determinant
+    r = [
+        [co_a * s, (c * h - b * i) * s, (b * f - c * e) * s],
+        [co_b * s, (a * i - c * g) * s, (c * d - a * f) * s],
+        [co_c * s, (b * g - a * h) * s, (a * e - b * d) * s],
+    ]
+    t = (m[0][3], m[1][3], m[2][3])
+    return [
+        r[0] + [-(r[0][0] * t[0] + r[0][1] * t[1] + r[0][2] * t[2])],
+        r[1] + [-(r[1][0] * t[0] + r[1][1] * t[1] + r[1][2] * t[2])],
+        r[2] + [-(r[2][0] * t[0] + r[2][1] * t[1] + r[2][2] * t[2])],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def matrix_from_joint_pose(pose):
+    """A joint pose (qx, qy, qz, qw, tx, ty, tz) as a 4x4 matrix. The quaternion is normalized."""
+    x, y, z, w, tx, ty, tz = pose
+    length = math.sqrt(x * x + y * y + z * z + w * w)
+    if length < 1.0e-12:
+        x, y, z, w = 0.0, 0.0, 0.0, 1.0
+    else:
+        x, y, z, w = x / length, y / length, z / length, w / length
+    return [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), tx],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), ty],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), tz],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def decompose(m):
+    """(location, quaternion (w, x, y, z), scale) of an affine matrix with no shear."""
+    scale = tuple(math.sqrt(m[0][c] ** 2 + m[1][c] ** 2 + m[2][c] ** 2) for c in range(3))
+    rotation = [[m[r][c] / scale[c] if scale[c] > 0.0 else 0.0 for c in range(3)] for r in range(3)]
+    location = (m[0][3], m[1][3], m[2][3])
+    return location, quaternion_from_matrix(rotation), scale
+
+
+def model_to_armature(armature_import_world):
+    """The avatar's model space to its imported armature's own space.
+
+    armature_import_world is the armature object's world matrix as the import left it, before
+    the avatar is keyed. The import put the model in Blender's world as MODEL_TO_IMPORTED.
+    """
+    return matmul(inverse(armature_import_world), MODEL_TO_IMPORTED)
+
+
+def avatar_object_matrix(root_to_world, armature_to_model):
+    """The armature object's world matrix that puts the model where the record's root does.
+
+    A point m of model space is the armature point K m, with K = model_to_armature, and Mikan
+    world puts it at root m, which Blender's world puts at MIKAN_TO_BLENDER root m. So the
+    object's matrix is MIKAN_TO_BLENDER root K^-1.
+    """
+    return matmul(matmul(MIKAN_TO_BLENDER, root_to_world), armature_to_model)
+
+
+@dataclass
+class AvatarRig:
+    """What keying an avatar onto an armature needs that does not change from frame to frame.
+
+    Bones are in parent-first order. A bone's parent is an index into the same list, or -1.
+    """
+
+    bone_names: list
+    bone_parents: list
+    bone_rests: list
+    bone_joints: list
+    # Per bone: rest^-1 parent_rest, or rest^-1 for a bone with no parent
+    _basis_left: list
+    # Per bone with a parent: parent_rest^-1 rest
+    _rest_in_parent: list
+    # Per keyed bone: R^-1 K^-1 rest, with R the joint's rest and K model_to_armature
+    _pose_right: list
+    _model_to_armature: list
+
+
+def prepare_avatar_rig(bone_names, bone_parents, bone_rests, bone_joints, rest_pose, model_to_armature_matrix):
+    """bone_rests are each bone's rest matrix in armature space (Blender's Bone.matrix_local).
+    bone_joints holds each bone's joint index, or -1 for a bone the track does not move."""
+    armature_to_model = inverse(model_to_armature_matrix)
+    basis_left = []
+    rest_in_parent = []
+    pose_right = []
+    for index, rest in enumerate(bone_rests):
+        rest_inverse = inverse(rest)
+        parent = bone_parents[index]
+        if parent >= 0:
+            basis_left.append(matmul(rest_inverse, bone_rests[parent]))
+            rest_in_parent.append(matmul(inverse(bone_rests[parent]), rest))
+        else:
+            basis_left.append(rest_inverse)
+            rest_in_parent.append(None)
+        joint = bone_joints[index]
+        if joint >= 0:
+            joint_rest_inverse = inverse(matrix_from_joint_pose(rest_pose[joint]))
+            pose_right.append(matmul(joint_rest_inverse, matmul(armature_to_model, rest)))
+        else:
+            pose_right.append(None)
+    return AvatarRig(
+        bone_names=list(bone_names),
+        bone_parents=list(bone_parents),
+        bone_rests=list(bone_rests),
+        bone_joints=list(bone_joints),
+        _basis_left=basis_left,
+        _rest_in_parent=rest_in_parent,
+        _pose_right=pose_right,
+        _model_to_armature=model_to_armature_matrix,
+    )
+
+
+def avatar_bone_bases(rig: AvatarRig, joint_poses):
+    """Each bone's pose matrix_basis for one record's joint poses, in the rig's bone order.
+
+    A joint's pose P and rest R are model space and relative to the avatar root, so P R^-1 is
+    how the record moves the joint, in model space. In the armature's space that is
+    K P R^-1 K^-1, and it moves the bone from its rest: the bone's posed armature space
+    matrix is T = K P R^-1 K^-1 rest. That holds whatever the importer did to the bone's own
+    axes, since rest carries them and the motion is applied on its left. At rest the head,
+    rest's translation, is K R's translation, so posed it is K P's translation.
+
+    A bone the track does not move keeps its rest relative to its parent:
+    T = T_parent parent_rest^-1 rest.
+
+    Blender poses a bone as T = T_parent parent_rest^-1 rest basis, or T = rest basis with no
+    parent, for a bone that inherits its parent's rotation and scale and is not connected.
+    So basis = rest^-1 parent_rest T_parent^-1 T.
+    """
+    posed = []
+    bases = []
+    k = rig._model_to_armature
+    for index, joint in enumerate(rig.bone_joints):
+        parent = rig.bone_parents[index]
+        if joint >= 0:
+            pose = matrix_from_joint_pose(joint_poses[joint])
+            armature_matrix = matmul(k, matmul(pose, rig._pose_right[index]))
+        elif parent >= 0:
+            armature_matrix = matmul(posed[parent], rig._rest_in_parent[index])
+        else:
+            armature_matrix = rig.bone_rests[index]
+        posed.append(armature_matrix)
+
+        if parent >= 0:
+            bases.append(matmul(rig._basis_left[index], matmul(inverse(posed[parent]), armature_matrix)))
+        else:
+            bases.append(matmul(rig._basis_left[index], armature_matrix))
+    return bases
 
 
 def continuous_quaternions(quaternions):

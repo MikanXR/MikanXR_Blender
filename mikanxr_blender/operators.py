@@ -38,7 +38,8 @@ class IMPORT_SCENE_OT_mikan_shot(bpy.types.Operator, ImportHelper):
             self.report({"WARNING"}, warning)
         self.report(
             {"INFO"},
-            f"Imported {shot.frame_count} camera frames and {len(report.mesh_roots)} meshes from {shot.folder.name}.",
+            f"Imported {shot.frame_count} camera frames, {len(report.mesh_roots)} meshes "
+            f"and {len(report.avatars)} avatars from {shot.folder.name}.",
         )
         return {"FINISHED"}
 

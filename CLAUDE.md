@@ -7,10 +7,10 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - `mikanxr_blender/`: the extension, the folder that gets zipped
 	- `shot.py`: parses and validates the folder. No `bpy`.
 	- `convert.py`: every conversion between Mikan and Blender. No `bpy`.
-	- `build_scene.py`: makes the camera, plate, meshes, world and key light
+	- `build_scene.py`: makes the camera, plate, meshes, avatars, world and key light
 	- `compositor.py`: the default plate composite
 	- `operators.py`: File > Import > Mikan Shot
-- `tests/`: `test_shot.py` (pytest), `blender_checks.py` (headless Blender), `synthetic_shot.py` (the fixture both use)
+- `tests/`: `test_shot.py` (pytest), `blender_checks.py` (headless Blender), `synthetic_shot.py` (the fixture both use, with one avatar whose model is not a VRM)
 
 ## Rules
 
@@ -18,6 +18,8 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - `shot.py` and `convert.py` stay free of `bpy`, so they run under plain pytest.
 - The minimum Blender is 5.0. The compositor is a node group on `scene.compositing_node_group`, and animation goes through `Action.fcurve_ensure_for_datablock`. Neither exists before 5.0.
 - Standard library and Blender's bundled modules only. No third-party packages.
+- The VRM add-on (extension id `vrm`, VRM Add-on for Blender) is an optional dependency for avatars. It is reached only through its operator `bpy.ops.import_scene.vrm` and the RNA properties it registers, never by importing its modules. Its absence is detected with `"vrm" in dir(bpy.ops.import_scene)` and turns into a warning.
+- An avatar's model space is the recording client's (glTF axes, facing -Z). `convert.MODEL_TO_IMPORTED` is where the VRM add-on's import puts it in Blender, and the avatar keying reads every bone through it. Joint poses are relative to the avatar root, not the parent.
 - A change to anything that places the camera, a mesh, or the environment is not done until `tests/blender_checks.py` passes in headless Blender.
 - A newer `mikan-shot` version than the add-on knows is refused with a message, never read on a guess.
 
@@ -32,6 +34,15 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - In a 5.x compositor node group, `ShaderNodeMix` has several sockets of the same name. Pick them by `identifier` (`A_Color`, `B_Color`, `Result_Color`) and `enabled`.
 - A world Environment Texture needs its vector turned by -90 degrees about Z for a Mikan lat-long image (centre -Z, right +X, top +Y) to land where Mikan's world puts it. `blender_checks.py` renders the world along three axes to hold this.
 - `world_to_camera_view` accounts for lens shift, sensor fit and pixel aspect, which is what makes it a fair reference for the reprojection check.
+- A pose bone that inherits rotation and scale and is not connected is posed as `T = T_parent parent_rest^-1 rest basis` in armature space. `blender_checks.py` holds `convert.avatar_bone_bases` to it on a hand-built armature.
+
+## Facts found by reading the VRM add-on (version 4.2.2)
+
+- It imports through Blender's glTF importer with `guess_original_bind_pose=False`, so bones rest at the file's node transforms, and every bone has `use_connect` off. The bone heuristic (`FORTUNE` for VRM 0.x, `BLENDER` for 1.0) changes a bone's own axes, not its head.
+- It turns a VRM 0.x armature half about Blender's +Z and applies the rotation, so both versions face Blender's -Y. This is what `MODEL_TO_IMPORTED` rests on. It holds for a real VRM 1.0 import. A VRM 0.x import has not been checked.
+- A headless session that imports a VRM must enable the add-on with `addon_utils.enable("bl_ext.blender_org.vrm", default_set=True, persistent=False)` and set `preferences.use_preferences_save = False`. Without `default_set=True` the add-on has no preferences and every VRM 1.0 import fails inside its MToon material code.
+- Spring bones are off unless `Armature.vrm_addon_extension.spring_bone1.enable_animation` is on. The MToon outline is a geometry nodes modifier named `MToon Outline (<material>)`.
+- A VRM 0.x model whose license asks for confirmation opens a dialog instead of importing when the operator runs from a script.
 
 ## Verification
 

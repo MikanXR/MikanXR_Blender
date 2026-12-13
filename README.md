@@ -9,6 +9,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 - The take's occlusion meshes as shadow catchers, so they take the character's shadow and hide whatever stands behind them
 - A world lit by the take's lighting estimate
 - A sun lamp along the estimate's key light direction, switched off. Switch it on for a harder shadow than the estimate alone gives.
+- Each avatar the take recorded, imported from its VRM model and keyed on the frames of the take: the armature's position, its bones, and its shape keys
 - A compositor that multiplies the plate by the Shadow Catcher pass and lays the render over it
 - Cycles with a transparent film, the Standard view transform so the plate keeps its colours, and the scene's resolution, frame rate and frame range set to the take's
 
@@ -16,6 +17,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 
 - Blender 5.0 or later
 - A shot folder exported from MikanXR with the scene function "Export Shot for Blender"
+- For avatars only: the VRM format add-on (VRM Add-on for Blender, from Get Extensions), enabled. Without it the import skips the avatars with a warning and builds the rest of the scene.
 
 ## Install
 
@@ -34,6 +36,10 @@ Zip the `mikanxr_blender` folder and install the zip from Edit > Preferences > G
 - Each scene frame is keyed with the camera record of the plate frame Blender shows on it. Where the plate holds a frame, because the take has a gap or runs slower than the movie's stated rate, the camera holds its pose with it. The scene takes the frame rate Blender reads from the plate.
 - The view transform is set to Standard. AgX or Filmic would grade the plate along with the render.
 - Only model stencils are exported. The per-frame occlusion matte is not.
+- An avatar whose model the take does not hold is skipped with a warning. A client does not upload the model of a restricted avatar.
+- A VRM whose license asks for confirmation does not import from a script. Such an avatar is skipped with a warning.
+- Bones are matched to the track's joints by name, and shape keys to its morph targets by name. A joint or morph target with no match is left unkeyed, and the import says how many.
+- The import turns off the avatar's spring bones and its MToon outline modifiers, so the track alone moves the bones and the render has no outline. Turn them back on from the VRM add-on's panels.
 
 ## Tests
 
@@ -50,4 +56,4 @@ blender --background --factory-startup --python tests/blender_checks.py
 blender --background --factory-startup --python tests/blender_checks.py -- <shot folder>
 ```
 
-A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it.
+A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on.

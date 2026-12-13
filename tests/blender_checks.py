@@ -13,7 +13,7 @@ from pathlib import Path
 
 import bpy
 from bpy_extras.object_utils import world_to_camera_view
-from mathutils import Vector
+from mathutils import Matrix, Vector
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -21,9 +21,10 @@ sys.path.insert(0, str(REPO_ROOT / "tests"))
 
 import synthetic_shot  # noqa: E402
 from mikanxr_blender import build_scene, convert  # noqa: E402
-from mikanxr_blender.shot import frame_numbers, load_shot  # noqa: E402
+from mikanxr_blender.shot import avatar_records_by_frame, frame_numbers, load_shot  # noqa: E402
 
 PIXEL_TOLERANCE = 0.5
+AVATAR_TOLERANCE = 1.0e-4
 failures = []
 
 
@@ -102,6 +103,90 @@ def check_synthetic_mesh_placement(report):
                 check(obj.is_shadow_catcher, f"{obj.name} is not a shadow catcher")
 
 
+def report_avatars(shot, report):
+    for avatar in shot.avatars:
+        print(f"avatar {avatar.name}: {len(avatar.records)} records, {len(avatar.joint_names)} joints")
+    skipped = [a for a in shot.avatars if any(f"'{a.name}' is skipped" in w for w in report.warnings)]
+    check(
+        len(report.avatars) + len(skipped) == len(shot.avatars),
+        "an avatar was neither imported nor skipped with a warning",
+    )
+
+
+def build_hand_armature(scene, avatar):
+    """An armature standing in for the VRM add-on's import of the avatar: each bone at its
+    joint's rest, in the space the import puts a model in, with bone axes of its own, under an
+    object the import left turned and moved."""
+    data = bpy.data.armatures.new("Hand Armature")
+    armature = bpy.data.objects.new("Hand Armature", data)
+    scene.collection.objects.link(armature)
+    armature.matrix_world = Matrix.Translation((1.0, 2.0, 0.5)) @ Matrix.Rotation(0.4, 4, "Z")
+    bpy.context.view_layer.update()
+
+    model_to_armature = Matrix(convert.model_to_armature([list(row) for row in armature.matrix_world]))
+    bpy.context.view_layer.objects.active = armature
+    bpy.ops.object.mode_set(mode="EDIT")
+    for joint, name in enumerate(avatar.joint_names):
+        bone = data.edit_bones.new(name)
+        bone.head = (0.0, 0.0, 0.0)
+        bone.tail = (0.0, 0.1, 0.0)
+        rest = Matrix(convert.matrix_from_joint_pose(avatar.rest_pose[joint]))
+        # Bone axes unlike the joint's, as an importer's bone heuristic leaves them
+        bone.matrix = model_to_armature @ rest @ Matrix.Rotation(0.3 + joint, 4, "X")
+    for joint, parent in enumerate(avatar.joint_parents):
+        if parent >= 0:
+            data.edit_bones[avatar.joint_names[joint]].parent = data.edit_bones[avatar.joint_names[parent]]
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    mesh_data = bpy.data.meshes.new("Hand Face")
+    mesh_data.from_pydata([(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0)], [], [(0, 1, 2)])
+    mesh = bpy.data.objects.new("Hand Face", mesh_data)
+    scene.collection.objects.link(mesh)
+    mesh.shape_key_add(name="Basis")
+    # Only the first morph target has a shape key, so the other is counted unmatched
+    mesh.shape_key_add(name=avatar.morph_target_names[0])
+    return armature, model_to_armature, mesh
+
+
+def check_avatar_keying(scene, shot):
+    avatar = shot.avatars[0]
+    armature, model_to_armature, mesh = build_hand_armature(scene, avatar)
+    rests = {bone.name: bone.matrix_local.copy() for bone in armature.data.bones}
+    plate_rate = scene.render.fps / scene.render.fps_base
+    report = build_scene.ImportReport()
+    build_scene.key_avatar(armature, [mesh], shot, avatar, plate_rate, report)
+    for warning in report.warnings:
+        print(f"avatar keying warning: {warning}")
+    check(
+        any("morph targets have no shape key" in w for w in report.warnings),
+        "the morph target with no shape key was not counted",
+    )
+
+    worst = 0.0
+    held = avatar_records_by_frame(shot, avatar, plate_rate)
+    for number, record in held:
+        scene.frame_set(number)
+        bpy.context.view_layer.update()
+        evaluated = armature.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        root = Matrix(record.root_to_world)
+        for joint, name in enumerate(avatar.joint_names):
+            pose = Matrix(convert.matrix_from_joint_pose(record.joint_poses[joint]))
+            rest = Matrix(convert.matrix_from_joint_pose(avatar.rest_pose[joint]))
+            posed = evaluated.matrix_world @ evaluated.pose.bones[name].matrix
+            # The head, and a point fixed to the joint off its origin
+            for joint_point in (Vector((0.0, 0.0, 0.0)), Vector((0.05, 0.1, -0.02))):
+                bone_point = rests[name].inverted() @ (model_to_armature @ rest @ joint_point)
+                expected = Vector(convert.point_to_blender(tuple(root @ pose @ joint_point)))
+                worst = max(worst, (posed @ bone_point - expected).length)
+        blink = mesh.data.shape_keys.key_blocks[avatar.morph_target_names[0]].value
+        check(abs(blink - record.morph_weights[0]) < 1.0e-5, f"frame {number}: blink is {blink}, not {record.morph_weights[0]}")
+
+    print(f"avatar keying: {len(avatar.joint_names)} joints over {len(held)} frames, worst error {worst:.2e} m")
+    check(worst <= AVATAR_TOLERANCE, f"avatar joint error {worst:.2e} m exceeds {AVATAR_TOLERANCE} m")
+    bpy.data.objects.remove(armature)
+    bpy.data.objects.remove(mesh)
+
+
 def render_looking_along(scene, direction, path):
     """The colour of the world seen along a Blender world direction."""
     camera_data = bpy.data.cameras.new("probe")
@@ -165,8 +250,10 @@ def main():
         plate_rate = scene.render.fps / scene.render.fps_base
         check(scene.frame_end == max(frame_numbers(shot, plate_rate)), "the frame range does not cover the track")
         check_reprojection(scene, shot, report)
+        report_avatars(shot, report)
         if synthetic:
             check_synthetic_mesh_placement(report)
+            check_avatar_keying(scene, shot)
             check_environment_orientation(scene, work_dir)
 
     if failures:

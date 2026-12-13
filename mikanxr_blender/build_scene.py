@@ -8,7 +8,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 from . import compositor, convert
-from .shot import Shot, frame_numbers, nominal_frame_rate, records_by_frame
+from .shot import Shot, ShotAvatar, avatar_records_by_frame, frame_numbers, nominal_frame_rate, records_by_frame
 
 COLLECTION_NAME = "Mikan Shot"
 CAMERA_NAME = "Mikan Camera"
@@ -27,6 +27,7 @@ class ImportReport:
     def __init__(self):
         self.camera = None
         self.mesh_roots = []
+        self.avatars = []
         self.warnings = []
 
     def warn(self, message: str):
@@ -39,8 +40,8 @@ def _ensure_collection(scene, name):
     return collection
 
 
-def _set_fcurve(action, datablock, data_path, index, frames, values):
-    fcurve = action.fcurve_ensure_for_datablock(datablock, data_path, index=index)
+def _set_fcurve(action, datablock, data_path, index, frames, values, group_name=""):
+    fcurve = action.fcurve_ensure_for_datablock(datablock, data_path, index=index, group_name=group_name)
     points = fcurve.keyframe_points
     points.clear()
     points.add(len(frames))
@@ -218,6 +219,202 @@ def _import_meshes(context, collection, shot: Shot, report: ImportReport):
     context.view_layer.update()
 
 
+def _vrm_addon_present() -> bool:
+    # The VRM add-on registers this operator when it is enabled. Asking for it imports nothing.
+    return "vrm" in dir(bpy.ops.import_scene)
+
+
+def _import_vrm(avatar: ShotAvatar, report: ImportReport):
+    """The objects the VRM add-on made from the avatar's model, or None when it made none."""
+    operator = bpy.ops.import_scene.vrm
+    known = operator.get_rna_type().properties.keys()
+    # Ask the add-on to leave the scene's settings alone and to make no outline preview
+    wanted = {
+        "use_addon_preferences": False,
+        "set_view_transform_to_standard_on_import": False,
+        "set_shading_type_to_material_on_import": False,
+        "enable_mtoon_outline_preview": False,
+    }
+    options = {key: value for key, value in wanted.items() if key in known}
+
+    before = set(bpy.data.objects)
+    try:
+        result = operator(filepath=str(avatar.model_path), **options)
+    except RuntimeError as error:
+        result = None
+        # The operator's error carries the add-on's traceback, whose exception line says why
+        lines = [line.strip() for line in str(error).splitlines() if line.strip()]
+        lines = [line for line in lines if not line.startswith("Location:")]
+        reason = lines[-1] if lines else "the import failed"
+    else:
+        reason = (
+            "the VRM add-on imported no armature from it. A VRM whose license asks for confirmation "
+            "imports only through File > Import > VRM"
+        )
+    imported = [obj for obj in bpy.data.objects if obj not in before]
+
+    if result == {"FINISHED"} and any(obj.type == "ARMATURE" for obj in imported):
+        return imported
+    for obj in imported:
+        bpy.data.objects.remove(obj)
+    report.warn(
+        f"The avatar '{avatar.name}' is skipped: its model '{avatar.model_path.name}' could not be imported: {reason}."
+    )
+    return None
+
+
+def _disable_vrm_extras(armature, objects):
+    """Turns off what the VRM add-on adds that would fight the track or the render."""
+    # Spring bones would move the bones the track keys
+    extension = getattr(armature.data, "vrm_addon_extension", None)
+    spring_bones = getattr(extension, "spring_bone1", None)
+    if spring_bones is not None and hasattr(spring_bones, "enable_animation"):
+        spring_bones.enable_animation = False
+
+    # The MToon outline is a geometry nodes modifier on each mesh
+    for obj in objects:
+        for modifier in obj.modifiers:
+            group = getattr(modifier, "node_group", None)
+            group_name = group.name if group is not None else ""
+            if modifier.type == "NODES" and (
+                modifier.name.startswith("MToon Outline") or group_name.startswith("VRM Add-on MToon 1.0 Outline")
+            ):
+                modifier.show_viewport = False
+                modifier.show_render = False
+
+
+def _bones_parent_first(armature_data):
+    order = []
+    pending = [bone for bone in armature_data.bones if bone.parent is None]
+    while pending:
+        bone = pending.pop(0)
+        order.append(bone)
+        pending.extend(bone.children)
+    return order
+
+
+def key_avatar(armature, meshes, shot: Shot, avatar: ShotAvatar, plate_rate: float, report: ImportReport):
+    """Keys an armature that holds the avatar's model as the VRM add-on imports it.
+
+    The armature's world matrix as it stands is taken as the one the import left. Its object
+    transform is keyed from each record's root, its bones by joint name, and the shape keys of
+    meshes by morph target name, on the frames the camera's records go to.
+    """
+    held = avatar_records_by_frame(shot, avatar, plate_rate)
+    if not held:
+        report.warn(f"The avatar '{avatar.name}' has no records, so it is not keyed.")
+        return
+
+    model_to_armature = convert.model_to_armature([list(row) for row in armature.matrix_world])
+    armature_to_model = convert.inverse(model_to_armature)
+    key_frames = [float(number) for number, _ in held]
+
+    # The object transform, from the root
+    armature.rotation_mode = "QUATERNION"
+    parts = [convert.decompose(convert.avatar_object_matrix(record.root_to_world, armature_to_model)) for _, record in held]
+    quaternions = convert.continuous_quaternions([rotation for _, rotation, _ in parts])
+    action = bpy.data.actions.new(f"{avatar.name} Track")
+    armature.animation_data_create().action = action
+    for axis in range(3):
+        _set_fcurve(action, armature, "location", axis, key_frames, [location[axis] for location, _, _ in parts])
+        _set_fcurve(action, armature, "scale", axis, key_frames, [scale[axis] for _, _, scale in parts])
+    for component in range(4):
+        _set_fcurve(action, armature, "rotation_quaternion", component, key_frames, [q[component] for q in quaternions])
+
+    # The bones, by joint name
+    bones = _bones_parent_first(armature.data)
+    bone_index = {bone.name: index for index, bone in enumerate(bones)}
+    joint_index = {name: index for index, name in enumerate(avatar.joint_names)}
+    missing = [name for name in avatar.joint_names if name not in bone_index]
+    if missing:
+        report.warn(
+            f"{len(missing)} of the avatar '{avatar.name}' joints have no bone of that name in its armature "
+            f"and are not keyed, among them '{missing[0]}'."
+        )
+    rig = convert.prepare_avatar_rig(
+        [bone.name for bone in bones],
+        [bone_index[bone.parent.name] if bone.parent is not None else -1 for bone in bones],
+        [[list(row) for row in bone.matrix_local] for bone in bones],
+        [joint_index.get(bone.name, -1) for bone in bones],
+        avatar.rest_pose,
+        model_to_armature,
+    )
+
+    bases_by_record = {}
+    for _, record in held:
+        if id(record) not in bases_by_record:
+            bases_by_record[id(record)] = convert.avatar_bone_bases(rig, record.joint_poses)
+    for index, bone in enumerate(bones):
+        if rig.bone_joints[index] < 0:
+            # A bone the track does not move keeps its rest pose under its parent
+            continue
+        pose_bone = armature.pose.bones[bone.name]
+        pose_bone.rotation_mode = "QUATERNION"
+        bone_parts = [convert.decompose(bases_by_record[id(record)][index]) for _, record in held]
+        bone_quaternions = convert.continuous_quaternions([rotation for _, rotation, _ in bone_parts])
+        path = f'pose.bones["{bpy.utils.escape_identifier(bone.name)}"]'
+        for axis in range(3):
+            _set_fcurve(
+                action, armature, f"{path}.location", axis, key_frames,
+                [location[axis] for location, _, _ in bone_parts], group_name=bone.name,
+            )
+        for component in range(4):
+            _set_fcurve(
+                action, armature, f"{path}.rotation_quaternion", component, key_frames,
+                [q[component] for q in bone_quaternions], group_name=bone.name,
+            )
+
+    # The shape keys, by morph target name, on every mesh that has one of that name
+    shape_keys = []
+    for mesh in meshes:
+        key = mesh.data.shape_keys if mesh.type == "MESH" else None
+        if key is not None and key not in shape_keys:
+            shape_keys.append(key)
+    unmatched = 0
+    for morph, name in enumerate(avatar.morph_target_names):
+        owners = [key for key in shape_keys if name in key.key_blocks]
+        if not owners:
+            unmatched += 1
+            continue
+        weights = [record.morph_weights[morph] for _, record in held]
+        for key in owners:
+            if key.animation_data is None or key.animation_data.action is None:
+                key.animation_data_create().action = bpy.data.actions.new(f"{avatar.name} Morphs")
+            path = f'key_blocks["{bpy.utils.escape_identifier(name)}"].value'
+            _set_fcurve(key.animation_data.action, key, path, 0, key_frames, weights)
+    if unmatched:
+        report.warn(
+            f"{unmatched} of the avatar '{avatar.name}' morph targets have no shape key of that name and are not keyed."
+        )
+
+
+def _import_avatars(context, collection, shot: Shot, plate_rate: float, report: ImportReport):
+    for avatar in shot.avatars:
+        if avatar.model_path is None:
+            report.warn(f"The avatar '{avatar.name}' is skipped: the shot holds no model file for it.")
+            continue
+        if not _vrm_addon_present():
+            report.warn(
+                f"The avatar '{avatar.name}' is skipped: importing its model needs the VRM add-on (VRM format), "
+                "which is not enabled."
+            )
+            continue
+
+        imported = _import_vrm(avatar, report)
+        if imported is None:
+            continue
+        armatures = [obj for obj in imported if obj.type == "ARMATURE"]
+        armature = max(armatures, key=lambda obj: len(obj.data.bones))
+        for obj in imported:
+            for owner in list(obj.users_collection):
+                owner.objects.unlink(obj)
+            collection.objects.link(obj)
+        _disable_vrm_extras(armature, imported)
+        context.view_layer.update()
+        key_avatar(armature, [obj for obj in imported if obj.type == "MESH"], shot, avatar, plate_rate, report)
+        report.avatars.append(armature)
+
+
 def _build_world(scene, shot: Shot):
     if shot.environment is None:
         return None
@@ -289,6 +486,7 @@ def build_scene(context, shot: Shot, with_compositor: bool = True) -> ImportRepo
     if clip is not None:
         _show_plate(camera, shot, clip, plate_rate, report)
     _import_meshes(context, collection, shot, report)
+    _import_avatars(context, collection, shot, plate_rate, report)
     if _build_world(scene, shot) is None:
         report.warn("The shot carries no lighting, so the world is unchanged. Light the scene by hand.")
     _build_key_light(collection, shot)

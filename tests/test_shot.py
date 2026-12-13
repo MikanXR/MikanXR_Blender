@@ -159,6 +159,265 @@ def test_continuous_quaternions_flip_a_far_neighbour():
     assert result[1] == (0.99, 0.1, -0.0, -0.0)
 
 
+def _transform_point(matrix, point):
+    return tuple(sum(matrix[r][c] * (tuple(point) + (1.0,))[c] for c in range(4)) for r in range(3))
+
+
+def _assert_points_close(found, expected, tolerance=1.0e-5):
+    for a, b in zip(found, expected):
+        assert a == pytest.approx(b, abs=tolerance)
+
+
+def _rotation(axis, angle, translation=(0.0, 0.0, 0.0)):
+    return convert.matrix_from_joint_pose(synthetic_shot._axis_angle_quaternion(axis, angle) + tuple(translation))
+
+
+def test_loads_the_synthetic_avatar(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
+    assert len(shot.avatars) == 1
+    avatar = shot.avatars[0]
+    assert avatar.name == synthetic_shot.AVATAR_NAME
+    assert avatar.joint_names == synthetic_shot.AVATAR_JOINT_NAMES
+    assert avatar.joint_parents == synthetic_shot.AVATAR_JOINT_PARENTS
+    assert avatar.morph_target_names == synthetic_shot.AVATAR_MORPH_NAMES
+    assert avatar.model_path is not None and avatar.model_path.name == f"{avatar.model_sha256}.vrm"
+    for found, expected in zip(avatar.rest_pose, synthetic_shot.avatar_rest_pose()):
+        assert found == pytest.approx(expected)
+
+    expected_records = synthetic_shot.avatar_records()
+    assert len(avatar.records) == len(expected_records)
+    time_us, root, joints, morphs = expected_records[2]
+    record = avatar.records[2]
+    assert record.time_us == time_us
+    for found_row, expected_row in zip(record.root_to_world, root):
+        assert found_row == pytest.approx(expected_row, abs=1.0e-6)
+    for found, expected in zip(record.joint_poses, joints):
+        assert found == pytest.approx(expected, abs=1.0e-6)
+    assert record.morph_weights == pytest.approx(morphs)
+
+
+def test_avatars_are_optional(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_avatars=False)
+    shot = shot_module.load_shot(folder)
+    assert shot.avatars == []
+    assert shot.frame_count == synthetic_shot.FRAME_COUNT and len(shot.meshes) == 1
+
+
+def _rewrite_avatars(folder, change):
+    path = folder / "avatars.json"
+    table = json.loads(path.read_text(encoding="utf-8"))
+    change(table)
+    path.write_text(json.dumps(table), encoding="utf-8")
+
+
+def test_an_avatar_without_a_model_file_has_no_model_path(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    _rewrite_avatars(folder, lambda t: t["avatars"][0].pop("model"))
+    assert shot_module.load_shot(folder).avatars[0].model_path is None
+
+
+def test_avatar_record_size():
+    # 8 bytes of time, then 16 root, 7 per joint and 1 per morph target floats
+    assert shot_module.avatar_record_size(3, 2) == 8 + 4 * (16 + 21 + 2)
+
+
+def test_refuses_a_short_avatars_bin(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    path = folder / "avatars.bin"
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(shot_module.ShotError, match="short"):
+        shot_module.load_shot(folder)
+
+
+def test_refuses_a_missing_avatars_bin(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    (folder / "avatars.bin").unlink()
+    with pytest.raises(shot_module.ShotError, match="avatars.bin"):
+        shot_module.load_shot(folder)
+
+
+def test_refuses_another_avatars_format(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    _rewrite_avatars(folder, lambda t: t.update(format="something-else"))
+    with pytest.raises(shot_module.ShotError, match="mikan-shot-avatars"):
+        shot_module.load_shot(folder)
+
+
+def test_refuses_a_newer_avatars_version(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    _rewrite_avatars(folder, lambda t: t.update(version=2))
+    with pytest.raises(shot_module.ShotError, match="Update the add-on"):
+        shot_module.load_shot(folder)
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda a: a.update(joint_parents=[-1, 0]), "3 joint names and 2 joint parents"),
+        (lambda a: a.update(rest_pose=a["rest_pose"][:-1]), "rest pose values"),
+        (lambda a: a.update(joint_parents=[-1, 0, 5]), "not a joint"),
+        (lambda a: a.update(joint_names=["hips", "spine", 3]), "not a list of names"),
+        (lambda a: a.update(record_offset=-8), "record_offset"),
+    ],
+)
+def test_refuses_a_malformed_avatar(tmp_path, change, message):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    _rewrite_avatars(folder, lambda t: change(t["avatars"][0]))
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_shot(folder)
+
+
+def test_refuses_records_out_of_time_order(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    records = synthetic_shot.avatar_records()
+    records[1], records[2] = records[2], records[1]
+    (folder / "avatars.bin").write_bytes(synthetic_shot.pack_avatar_records(records))
+    with pytest.raises(shot_module.ShotError, match="out of time order"):
+        shot_module.load_shot(folder)
+
+
+def test_refuses_two_avatars_sharing_records(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    _rewrite_avatars(folder, lambda t: t["avatars"].append(dict(t["avatars"][0], name="Copy")))
+    with pytest.raises(shot_module.ShotError, match="share bytes"):
+        shot_module.load_shot(folder)
+
+
+def test_avatar_records_go_to_the_camera_frames(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
+    held = shot_module.avatar_records_by_frame(shot, shot.avatars[0])
+    assert [number for number, _ in held] == shot_module.frame_numbers(shot)
+    assert [record for _, record in held] == shot.avatars[0].records
+
+
+def test_avatar_records_hold_on_a_repeated_plate_frame(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
+    avatar = shot.avatars[0]
+    for record, time_us in zip(avatar.records, (0, 66674, 100012, 133349, 166687)):
+        record.time_us = time_us
+    held = shot_module.avatar_records_by_frame(shot, avatar, 30.0)
+    assert [number for number, _ in held] == [1, 2, 3, 4, 5, 6, 7]
+    assert [avatar.records.index(record) for _, record in held] == [0, 0, 0, 1, 2, 3, 4]
+
+
+def test_the_imported_model_faces_blender_minus_y():
+    # The model's up is Blender's up, its forward (-Z) is Blender's -Y, and its +X is Blender's -X
+    k = convert.MODEL_TO_IMPORTED
+    assert _transform_point(k, (0.0, 1.0, 0.0)) == (0.0, 0.0, 1.0)
+    assert _transform_point(k, (0.0, 0.0, -1.0)) == (0.0, -1.0, 0.0)
+    assert _transform_point(k, (1.0, 0.0, 0.0)) == (-1.0, 0.0, 0.0)
+    # A half turn about Blender's +Z after the axis change
+    half_turn_z = [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    assert convert.matmul(half_turn_z, convert.MIKAN_TO_BLENDER) == k
+    # The same as the axis change after a half turn about the model's +Y
+    half_turn_y = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    assert convert.matmul(convert.MIKAN_TO_BLENDER, half_turn_y) == k
+
+
+def test_inverse_of_a_scaled_turned_moved_matrix():
+    matrix = _rotation((0.3, 1.0, -0.2), 0.7, (0.5, -1.0, 2.0))
+    for row in range(3):
+        for column in range(3):
+            matrix[row][column] *= 1.5
+    product = convert.matmul(matrix, convert.inverse(matrix))
+    for row in range(4):
+        assert product[row] == pytest.approx(convert.IDENTITY[row], abs=1.0e-12)
+
+
+def test_joint_pose_matrix_decomposes_back():
+    quaternion = synthetic_shot._axis_angle_quaternion((0.3, 1.0, -0.2), 0.7)
+    location, rotation, scale = convert.decompose(convert.matrix_from_joint_pose(quaternion + (0.5, -1.0, 2.0)))
+    assert location == pytest.approx((0.5, -1.0, 2.0))
+    assert scale == pytest.approx((1.0, 1.0, 1.0))
+    # decompose gives (w, x, y, z)
+    assert rotation == pytest.approx((quaternion[3],) + quaternion[:3])
+
+
+# Where an armature object sat after the import, so the conversion cannot lean on identity
+ARMATURE_IMPORT_WORLD = _rotation((0.0, 0.0, 1.0), 0.4, (1.0, 2.0, 0.5))
+
+
+def test_avatar_object_matrix_puts_the_model_where_the_root_does():
+    k = convert.model_to_armature(ARMATURE_IMPORT_WORLD)
+    root = synthetic_shot.avatar_root(3)
+    world = convert.avatar_object_matrix(root, convert.inverse(k))
+    for model_point in [(0.0, 0.0, 0.0), (0.3, 1.6, -0.2), (-1.0, 0.5, 0.25)]:
+        armature_point = _transform_point(k, model_point)
+        expected = convert.point_to_blender(_transform_point(root, model_point))
+        _assert_points_close(_transform_point(world, armature_point), expected)
+
+
+def _synthetic_rig():
+    """An armature as an importer could leave the synthetic avatar: each bone at its joint
+    with axes of its own, a helper bone between spine and head that no joint names, and a
+    bone for the head's end."""
+    k = convert.model_to_armature(ARMATURE_IMPORT_WORLD)
+    rest_pose = synthetic_shot.avatar_rest_pose()
+
+    def bone_at(joint, axes):
+        return convert.matmul(convert.matmul(k, convert.matrix_from_joint_pose(rest_pose[joint])), axes)
+
+    hips = bone_at(0, _rotation((1.0, 0.0, 0.0), 1.2))
+    spine = bone_at(1, _rotation((0.0, 1.0, 1.0), -0.6))
+    helper = convert.matmul(spine, _rotation((0.0, 0.0, 1.0), 0.5, (0.0, 0.1, 0.0)))
+    head = bone_at(2, _rotation((1.0, 1.0, 0.0), 2.0))
+    head_end = convert.matmul(head, _rotation((0.0, 1.0, 0.0), 0.0, (0.0, 0.15, 0.0)))
+    names = ["hips", "spine", "helper", "head", "head_end"]
+    parents = [-1, 0, 1, 2, 3]
+    rests = [hips, spine, helper, head, head_end]
+    joints = [0, 1, -1, 2, -1]
+    return k, names, parents, rests, joints, rest_pose
+
+
+def _blender_pose(parents, rests, bases):
+    """Each bone's posed armature space matrix as Blender computes it from matrix_basis."""
+    posed = []
+    for index, basis in enumerate(bases):
+        parent = parents[index]
+        if parent >= 0:
+            local = convert.matmul(convert.inverse(rests[parent]), rests[index])
+            posed.append(convert.matmul(convert.matmul(posed[parent], local), basis))
+        else:
+            posed.append(convert.matmul(rests[index], basis))
+    return posed
+
+
+def test_bone_bases_put_every_joint_where_the_record_does():
+    k, names, parents, rests, joints, rest_pose = _synthetic_rig()
+    rig = convert.prepare_avatar_rig(names, parents, rests, joints, rest_pose, k)
+
+    for _, _, joint_poses, _ in synthetic_shot.avatar_records():
+        posed = _blender_pose(parents, rests, convert.avatar_bone_bases(rig, joint_poses))
+        for bone, joint in enumerate(joints):
+            if joint < 0:
+                continue
+            rest_joint = convert.matrix_from_joint_pose(rest_pose[joint])
+            pose_joint = convert.matrix_from_joint_pose(joint_poses[joint])
+            # The head is the joint's translation, and a point fixed to the joint moves with it
+            for joint_point in [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.2, -0.05)]:
+                rest_armature_point = _transform_point(convert.matmul(k, rest_joint), joint_point)
+                bone_point = _transform_point(convert.inverse(rests[bone]), rest_armature_point)
+                expected = _transform_point(convert.matmul(k, pose_joint), joint_point)
+                _assert_points_close(_transform_point(posed[bone], bone_point), expected)
+
+
+def test_a_bone_no_joint_names_keeps_its_rest_under_its_parent():
+    k, names, parents, rests, joints, rest_pose = _synthetic_rig()
+    rig = convert.prepare_avatar_rig(names, parents, rests, joints, rest_pose, k)
+    bases = convert.avatar_bone_bases(rig, synthetic_shot.avatar_records()[4][2])
+    for bone in (2, 4):
+        for row in range(4):
+            assert bases[bone][row] == pytest.approx(convert.IDENTITY[row], abs=1.0e-9)
+
+
+def test_the_rest_pose_keys_every_bone_at_rest():
+    k, names, parents, rests, joints, rest_pose = _synthetic_rig()
+    rig = convert.prepare_avatar_rig(names, parents, rests, joints, rest_pose, k)
+    for basis in convert.avatar_bone_bases(rig, rest_pose):
+        for row in range(4):
+            assert basis[row] == pytest.approx(convert.IDENTITY[row], abs=1.0e-9)
+
+
 def test_frame_rate_splits_into_fps_and_base():
     fps, base = convert.blender_frame_rate(29.97)
     assert fps == 30

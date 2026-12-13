@@ -5,6 +5,7 @@ Pure Python. The plate is not a real movie: the import warns and carries on with
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import struct
@@ -160,7 +161,95 @@ def _write_environment(path: Path):
                 handle.write(_rgbe(environment_color(environment_direction(u, v))))
 
 
-def write_synthetic_shot(folder, with_lighting=True) -> Path:
+AVATAR_NAME = "Synth"
+AVATAR_JOINT_NAMES = ["hips", "spine", "head"]
+AVATAR_JOINT_PARENTS = [-1, 0, 1]
+AVATAR_MORPH_NAMES = ["blink", "smile"]
+# Not a VRM: the import warns and skips the model
+AVATAR_MODEL_BYTES = b"synthetic avatar model, not a VRM"
+
+
+def _axis_angle_quaternion(axis, angle):
+    """(x, y, z, w) of a turn about an axis."""
+    x, y, z = _normalize(axis)
+    s = math.sin(angle * 0.5)
+    return (x * s, y * s, z * s, math.cos(angle * 0.5))
+
+
+def avatar_rest_pose():
+    """One (qx, qy, qz, qw, tx, ty, tz) per joint, in model space. Turned, so a rest that the
+    keying ignored would show."""
+    return [
+        _axis_angle_quaternion((0.0, 1.0, 0.0), 0.3) + (0.0, 0.9, 0.0),
+        _axis_angle_quaternion((1.0, 0.0, 0.0), 0.1) + (0.0, 1.2, 0.02),
+        _axis_angle_quaternion((0.0, 0.0, 1.0), -0.2) + (0.01, 1.6, 0.0),
+    ]
+
+
+def avatar_root(index):
+    """Model space to Mikan world: a turn about +Y and a move, changing every frame."""
+    angle = math.radians(15.0 * index)
+    c, s = math.cos(angle), math.sin(angle)
+    return [
+        [c, 0.0, s, 0.2 + 0.05 * index],
+        [0.0, 1.0, 0.0, 0.0],
+        [-s, 0.0, c, -0.4],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def avatar_records():
+    """(time_us, root, joint poses, morph weights) on every camera frame."""
+    records = []
+    for index, frame in enumerate(camera_frames()):
+        joints = [
+            _axis_angle_quaternion((0.2, 1.0, 0.1), 0.3 + 0.1 * index) + (0.02 * index, 0.9 + 0.01 * index, 0.0),
+            _axis_angle_quaternion((1.0, 0.0, 0.3), 0.1 + 0.05 * index) + (0.0, 1.2, 0.02 + 0.01 * index),
+            _axis_angle_quaternion((0.0, 0.2, 1.0), -0.2 + 0.08 * index) + (0.01, 1.6 - 0.01 * index, 0.0),
+        ]
+        morphs = [index / 4.0, 1.0 - index / 4.0]
+        records.append((frame["time_us"], avatar_root(index), joints, morphs))
+    return records
+
+
+def pack_avatar_records(records) -> bytes:
+    """avatars.bin's bytes for one avatar's records."""
+    data = b""
+    for time_us, root, joints, morphs in records:
+        floats = _flatten(root) + [value for joint in joints for value in joint] + list(morphs)
+        data += struct.pack(f"<q{len(floats)}f", time_us, *floats)
+    return data
+
+
+def _write_avatars(folder: Path) -> str:
+    (folder / "avatars").mkdir(parents=True, exist_ok=True)
+    sha256 = hashlib.sha256(AVATAR_MODEL_BYTES).hexdigest()
+    (folder / "avatars" / f"{sha256}.vrm").write_bytes(AVATAR_MODEL_BYTES)
+    records = avatar_records()
+    (folder / "avatars.bin").write_bytes(pack_avatar_records(records))
+    table = {
+        "format": "mikan-shot-avatars",
+        "version": 1,
+        "avatars": [
+            {
+                "name": AVATAR_NAME,
+                "client_id": "SyntheticClient",
+                "model_sha256": sha256,
+                "model": f"avatars/{sha256}.vrm",
+                "joint_names": AVATAR_JOINT_NAMES,
+                "joint_parents": AVATAR_JOINT_PARENTS,
+                "rest_pose": [value for joint in avatar_rest_pose() for value in joint],
+                "morph_target_names": AVATAR_MORPH_NAMES,
+                "record_count": len(records),
+                "record_offset": 0,
+            }
+        ],
+    }
+    (folder / "avatars.json").write_text(json.dumps(table), encoding="utf-8")
+    return "avatars.json"
+
+
+def write_synthetic_shot(folder, with_lighting=True, with_avatars=True) -> Path:
     folder = Path(folder)
     (folder / "meshes").mkdir(parents=True, exist_ok=True)
 
@@ -237,6 +326,9 @@ def write_synthetic_shot(folder, with_lighting=True) -> Path:
             "right": "+X",
             "top": "+Y",
         }
+
+    if with_avatars:
+        manifest["avatars"] = _write_avatars(folder)
 
     (folder / "shot.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return folder
