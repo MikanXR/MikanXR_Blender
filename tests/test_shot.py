@@ -80,7 +80,6 @@ def test_refuses_a_missing_member(tmp_path):
 def test_records_are_numbered_by_time(tmp_path):
     shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
     assert shot_module.frame_numbers(shot) == [1, 2, 3, 4, 5]
-    assert shot_module.max_frame_jitter(shot) < 0.01
 
 
 def test_a_plate_frame_without_a_pose_leaves_a_gap(tmp_path):
@@ -91,10 +90,20 @@ def test_a_plate_frame_without_a_pose_leaves_a_gap(tmp_path):
     assert shot_module.frame_numbers(shot) == [1, 3, 4, 5, 6]
 
 
-def test_uneven_timing_is_measured(tmp_path):
+def test_a_plate_frame_just_past_its_mark_shows_a_frame_later():
+    # Times from a real take against the plate's own 30 fps: the second plate frame is
+    # presented 7 microseconds after frame 3's mark, so Blender first shows it on frame 4
+    assert [shot_module.first_frame_showing(t, 30.0) for t in (0, 66674, 100012, 133349)] == [1, 4, 5, 6]
+    # A plate frame on its mark, as rounded to whole microseconds, shows on that frame
+    assert [shot_module.first_frame_showing(t, 30.0) for t in (33333, 66667, 100000)] == [2, 3, 4]
+
+
+def test_a_repeated_plate_frame_holds_its_record(tmp_path):
     shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
-    shot.frames[-1].time_us += synthetic_shot.FRAME_PERIOD_US * 2 // 5
-    assert shot_module.max_frame_jitter(shot) == pytest.approx(0.4, abs=0.01)
+    for frame, time_us in zip(shot.frames, (0, 66674, 100012, 133349, 166687)):
+        frame.time_us = time_us
+    records = shot_module.records_by_frame(shot, 30.0)
+    assert [shot.frames.index(record) for record in records] == [0, 0, 0, 1, 2, 3, 4]
 
 
 def test_axis_conversion_keeps_up_and_forward():

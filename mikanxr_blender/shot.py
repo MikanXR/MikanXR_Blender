@@ -8,6 +8,7 @@ Matrices are 4x4 nested lists in row-major order, as they are stored on disk.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -244,26 +245,43 @@ def nominal_frame_rate(shot: Shot) -> float:
     return 30.0
 
 
-def frame_numbers(shot: Shot) -> list:
-    """The 1-based plate frame each camera record belongs to.
+def first_frame_showing(time_us: int, plate_rate: float) -> int:
+    """The first 1-based Blender frame on which a movie clip shows the plate frame presented at time_us.
+
+    Blender does not round a plate frame's time to a frame. Frame n of a clip looks for the
+    time (n - 1) / rate, with the clip's own rate, and shows the latest plate frame presented
+    at or before it. A plate frame whose time sits a few microseconds past that mark is
+    therefore first seen a frame later than rounding would put it.
+    """
+    position = max(0, int(time_us * plate_rate / 1.0e6) - 1)
+    while math.floor(position * 1.0e6 / plate_rate + 0.5) < time_us:
+        position += 1
+    return position + 1
+
+
+def frame_numbers(shot: Shot, plate_rate: float = 0.0) -> list:
+    """The 1-based Blender frame on which the plate first shows each camera record's frame.
 
     A record's time is its frame's presentation time in the plate, so the frame comes from
-    the time, never from the record's position: a plate frame recorded without a pose
-    leaves a gap in the track, and every record after it would land a frame early.
+    the time, never from the record's position. plate_rate is the rate Blender reads from
+    the plate, and the shot's own rate stands in when the plate is not loaded.
     """
-    rate = nominal_frame_rate(shot)
-    return [int(round(frame.time_us * rate / 1.0e6)) + 1 for frame in shot.frames]
+    rate = plate_rate if plate_rate > 0.0 else nominal_frame_rate(shot)
+    return [first_frame_showing(frame.time_us, rate) for frame in shot.frames]
 
 
-def max_frame_jitter(shot: Shot) -> float:
-    """How far a record's time sits from the centre of its plate frame, in frames.
+def records_by_frame(shot: Shot, plate_rate: float = 0.0) -> list:
+    """The camera record in view on each Blender frame, from frame 1 to the last record's frame.
 
-    Near half a frame means the plate's timing is uneven, and a record may have been
-    rounded onto the wrong frame.
+    Blender holds a plate frame until the next one is due, so a frame between two records
+    belongs to the earlier record. Two records due on one frame leave the later one in view.
     """
-    rate = nominal_frame_rate(shot)
-    worst = 0.0
-    for frame in shot.frames:
-        position = frame.time_us * rate / 1.0e6
-        worst = max(worst, abs(position - round(position)))
-    return worst
+    first = {}
+    for number, frame in zip(frame_numbers(shot, plate_rate), shot.frames):
+        first[number] = frame
+    records = []
+    current = shot.frames[0]
+    for number in range(1, max(first) + 1):
+        current = first.get(number, current)
+        records.append(current)
+    return records

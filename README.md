@@ -31,7 +31,7 @@ Zip the `mikanxr_blender` folder and install the zip from Edit > Preferences > G
 ## Known limits
 
 - The lighting estimate is low frequency. It lights matte surfaces well and gives a glossy surface nothing to reflect.
-- Each camera key sits on the plate frame its recorded time names. A plate frame the phone recorded without a pose has no key, and the camera interpolates across it. A take with uneven frame timing gets a warning at import, since the plate may then drift against the camera.
+- Each scene frame is keyed with the camera record of the plate frame Blender shows on it. Where the plate holds a frame, because the take has a gap or runs slower than the movie's stated rate, the camera holds its pose with it. The scene takes the frame rate Blender reads from the plate.
 - The view transform is set to Standard. AgX or Filmic would grade the plate along with the render.
 - Only model stencils are exported. The per-frame occlusion matte is not.
 

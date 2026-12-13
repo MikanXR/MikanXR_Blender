@@ -53,7 +53,8 @@ def check_reprojection(scene, shot, report):
     width = shot.image_width
     height = shot.image_height
     count = shot.frame_count
-    numbers = frame_numbers(shot)
+    # The rate the import keyed the camera at is the one it gave the scene
+    numbers = frame_numbers(shot, scene.render.fps / scene.render.fps_base)
     sample_frames = sorted({0, count // 4, count // 2, (3 * count) // 4, count - 1})
 
     worst = 0.0
@@ -161,7 +162,8 @@ def main():
             print(f"warning: {warning}")
 
         check(scene.camera is report.camera, "the scene camera is not the imported one")
-        check(scene.frame_end == max(frame_numbers(shot)), "the frame range does not cover the track")
+        plate_rate = scene.render.fps / scene.render.fps_base
+        check(scene.frame_end == max(frame_numbers(shot, plate_rate)), "the frame range does not cover the track")
         check_reprojection(scene, shot, report)
         if synthetic:
             check_synthetic_mesh_placement(report)
