@@ -300,6 +300,126 @@ def test_avatar_records_hold_on_a_repeated_plate_frame(tmp_path):
     assert [avatar.records.index(record) for _, record in held] == [0, 0, 0, 1, 2, 3, 4]
 
 
+def _rewrite_stem(folder, change):
+    _rewrite_manifest(folder, lambda m: change(m["audio"]["stems"][0]))
+
+
+def test_audio_is_optional(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_audio=False)
+    shot = shot_module.load_shot(folder)
+    assert shot.audio is None
+    assert shot.frame_count == synthetic_shot.FRAME_COUNT
+
+
+def test_loads_the_synthetic_audio_stems(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    shot = shot_module.load_shot(folder)
+    assert shot.audio is not None and len(shot.audio.stems) == len(synthetic_shot.AUDIO_STEMS)
+    for index, (stem, expected) in enumerate(zip(shot.audio.stems, synthetic_shot.AUDIO_STEMS)):
+        label, kind, sample_rate, channel_count, frame_count = expected
+        assert (stem.label, stem.kind, stem.sample_format) == (label, kind, "s16")
+        assert (stem.sample_rate, stem.channel_count, stem.frame_count) == (sample_rate, channel_count, frame_count)
+        assert stem.path == (folder / "audio" / f"{label}.wav").resolve() and stem.path.is_file()
+        assert stem.anchors == [tuple(anchor) for anchor in synthetic_shot.audio_stem_anchors(index)]
+
+
+def test_a_stem_whose_file_is_missing_still_loads(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    (folder / "audio" / "mic.wav").unlink()
+    stem = shot_module.load_shot(folder).audio.stems[0]
+    assert stem.label == "mic" and not stem.path.is_file()
+
+
+def test_refuses_a_stem_outside_the_folder(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    (tmp_path / "outside.wav").write_bytes(b"x")
+    _rewrite_stem(folder, lambda s: s.update(file="../outside.wav"))
+    with pytest.raises(shot_module.ShotError, match="outside the shot folder"):
+        shot_module.load_shot(folder)
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda s: s.update(kind="output"), "'kind' is 'output'"),
+        (lambda s: s.pop("kind"), "'kind' is None"),
+        (lambda s: s.update(sample_format="u8"), "'sample_format' is 'u8'"),
+        (lambda s: s.update(label=""), "no valid 'label'"),
+        (lambda s: s.update(file=""), "empty member"),
+        (lambda s: s.update(sample_rate=0), "no valid 'sample_rate'"),
+        (lambda s: s.update(sample_rate="48000"), "no valid 'sample_rate'"),
+        (lambda s: s.update(channel_count=0), "no valid 'channel_count'"),
+        (lambda s: s.update(frame_count=-1), "no valid 'frame_count'"),
+        (lambda s: s.update(anchors={}), "'anchors' is not a list"),
+        (lambda s: s.update(anchors=[[0, 0], [4800]]), "not a \\[frame, time_us\\] pair"),
+        (lambda s: s.update(anchors=[[0, 0], [4800.5, 100000]]), "not a \\[frame, time_us\\] pair"),
+        (lambda s: s.update(anchors=[[0, 0], "4800,100000"]), "not a \\[frame, time_us\\] pair"),
+        (lambda s: s.update(anchors=[[-1, 0]]), "not a \\[frame, time_us\\] pair"),
+        (lambda s: s.update(anchors=[[4800, 100000], [0, 0]]), "anchors out of order"),
+        (lambda s: s.update(anchors=[[0, 0], [4800, 0]]), "anchors out of order"),
+    ],
+)
+def test_refuses_a_malformed_stem(tmp_path, change, message):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    _rewrite_stem(folder, change)
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_shot(folder)
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda m: m.update(audio=[]), "malformed audio block"),
+        (lambda m: m.update(audio={}), "no 'stems'"),
+        (lambda m: m.update(audio={"stems": {}}), "'stems' is not a list"),
+        (lambda m: m.update(audio={"stems": ["mic"]}), "audio stem 0 is malformed"),
+    ],
+)
+def test_refuses_a_malformed_audio_block(tmp_path, change, message):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    _rewrite_manifest(folder, change)
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_shot(folder)
+
+
+def _stem(sample_rate, anchors):
+    return shot_module.AudioStem(
+        label="mic", kind="input", path=Path("mic.wav"), sample_rate=sample_rate, channel_count=2,
+        sample_format="f32", frame_count=0, anchors=anchors,
+    )
+
+
+def test_a_stem_on_its_nominal_rate_has_no_offset():
+    stem = _stem(48000, [(0, 0), (48000, 1000000), (96000, 2000000)])
+    assert shot_module.stem_measured_rate(stem) == pytest.approx(48000.0)
+    assert shot_module.stem_offset_ms(stem, 60000000) == pytest.approx(0.0, abs=1.0e-9)
+
+
+def test_a_slow_device_puts_its_sound_before_the_picture():
+    # A second of the device's clock took 1.000021 seconds of plate time
+    stem = _stem(96000, [(0, 0), (96000, 1000021), (192000, 2000042)])
+    assert shot_module.stem_measured_rate(stem) == pytest.approx(96000.0 / 1.000021)
+    # After a minute the device has made 21 parts in a million fewer frames than nominal
+    assert shot_module.stem_offset_ms(stem, 60000000) == pytest.approx(-60000.0 * 21.0e-6 / 1.000021, abs=1.0e-6)
+
+
+def test_a_fast_device_puts_its_sound_after_the_picture():
+    stem = _stem(48000, [(0, 0), (48048, 1000000)])
+    assert shot_module.stem_offset_ms(stem, 10000000) == pytest.approx(10.0)
+
+
+def test_a_first_anchor_off_zero_carries_into_the_offset():
+    # Stem frame 0 was captured 5 ms into the plate, on a device that keeps its nominal rate
+    stem = _stem(48000, [(0, 5000), (48000, 1005000)])
+    assert shot_module.stem_offset_ms(stem, 10000000) == pytest.approx(-5.0)
+
+
+def test_a_stem_with_one_anchor_has_no_measured_rate():
+    stem = _stem(48000, [(0, 0)])
+    assert shot_module.stem_measured_rate(stem) is None
+    assert shot_module.stem_offset_ms(stem, 1000000) is None
+
+
 def test_the_imported_model_faces_blender_minus_y():
     # The model's up is Blender's up, its forward (-Z) is Blender's -Y, and its +X is Blender's -X
     k = convert.MODEL_TO_IMPORTED

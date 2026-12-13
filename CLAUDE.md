@@ -7,10 +7,10 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - `mikanxr_blender/`: the extension, the folder that gets zipped
 	- `shot.py`: parses and validates the folder. No `bpy`.
 	- `convert.py`: every conversion between Mikan and Blender. No `bpy`.
-	- `build_scene.py`: makes the camera, plate, meshes, avatars, world and key light
+	- `build_scene.py`: makes the camera, plate, meshes, avatars, sound strips, world and key light
 	- `compositor.py`: the default plate composite
 	- `operators.py`: File > Import > Mikan Shot
-- `tests/`: `test_shot.py` (pytest), `blender_checks.py` (headless Blender), `synthetic_shot.py` (the fixture both use, with one avatar whose model is not a VRM)
+- `tests/`: `test_shot.py` (pytest), `blender_checks.py` (headless Blender), `synthetic_shot.py` (the fixture both use, with one avatar whose model is not a VRM and two audio stems that are real WAV files)
 
 ## Rules
 
@@ -35,6 +35,11 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - A world Environment Texture needs its vector turned by -90 degrees about Z for a Mikan lat-long image (centre -Z, right +X, top +Y) to land where Mikan's world puts it. `blender_checks.py` renders the world along three axes to hold this.
 - `world_to_camera_view` accounts for lens shift, sensor fit and pixel aspect, which is what makes it a fair reference for the reprojection check.
 - A pose bone that inherits rotation and scale and is not connected is posed as `T = T_parent parent_rest^-1 rest basis` in armature space. `blender_checks.py` holds `convert.avatar_bone_bases` to it on a hand-built armature.
+
+- In 5.1 a sequence editor holds its strips in `strips` and `strips_all`. `sequences` and `sequences_all` are gone. A sound strip comes from `strips.new_sound(name, filepath, channel, frame_start)`, and its extent is read from `left_handle`, `right_handle` and `duration`, since `frame_final_start`, `frame_final_end` and `frame_final_duration` are deprecated for 6.0. A new scene has no sequence editor until `scene.sequence_editor_create()`.
+- `new_sound` does not fail on a file that is missing or is not sound. It returns a strip one frame long whose `sound.samplerate` is 0 and whose `sound.channels` is `INVALID`. The import reads the sample rate to tell.
+- Blender 5.1 reads a 32 bit float WAV at 96 kHz and an RF64 WAV (checked with a small file that has the RF64 header, not one past 4 GB).
+- A sound strip needs no scene audio setting to play or to mix down. A render carries sound only when the output is a video and `render.ffmpeg.audio_codec` is not `NONE`, which is its default. The import leaves the output settings alone.
 
 ## Facts found by reading the VRM add-on (version 4.2.2)
 

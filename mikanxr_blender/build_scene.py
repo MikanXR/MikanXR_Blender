@@ -8,7 +8,17 @@ import bpy
 from mathutils import Matrix, Vector
 
 from . import compositor, convert
-from .shot import Shot, ShotAvatar, avatar_records_by_frame, frame_numbers, nominal_frame_rate, records_by_frame
+from .shot import (
+    Shot,
+    ShotAvatar,
+    avatar_records_by_frame,
+    first_frame_showing,
+    frame_numbers,
+    nominal_frame_rate,
+    records_by_frame,
+    stem_measured_rate,
+    stem_offset_ms,
+)
 
 COLLECTION_NAME = "Mikan Shot"
 CAMERA_NAME = "Mikan Camera"
@@ -28,10 +38,15 @@ class ImportReport:
         self.camera = None
         self.mesh_roots = []
         self.avatars = []
+        self.sound_strips = []
         self.warnings = []
+        self.infos = []
 
     def warn(self, message: str):
         self.warnings.append(message)
+
+    def info(self, message: str):
+        self.infos.append(message)
 
 
 def _ensure_collection(scene, name):
@@ -415,6 +430,61 @@ def _import_avatars(context, collection, shot: Shot, plate_rate: float, report: 
         report.avatars.append(armature)
 
 
+def _report_stem_drift(shot: Shot, stem, report: ImportReport):
+    """Says how far the stem's sound is from its picture at the end of the shot."""
+    end_time_us = shot.frames[-1].time_us
+    offset_ms = stem_offset_ms(stem, end_time_us)
+    if offset_ms is None:
+        report.info(f"The audio stem '{stem.label}' has too few anchors to measure its drift against the plate.")
+        return
+    side = "after" if offset_ms >= 0.0 else "before"
+    report.info(
+        f"The audio stem '{stem.label}' ran at {stem_measured_rate(stem):.2f} Hz against a nominal "
+        f"{stem.sample_rate} Hz. Played at the nominal rate, its sound is {abs(offset_ms):.1f} ms {side} "
+        "the picture at the end of the shot."
+    )
+
+
+def add_sound_strips(scene, shot: Shot, plate_rate: float, report: ImportReport):
+    """One sound strip per audio stem in the scene's sequencer, each on a channel of its own.
+
+    A stem's frame 0 is plate time 0, so every strip starts on the scene frame that shows the
+    plate frame presented at that time. A strip plays at its file's own rate: the drift the
+    anchors measure is reported and not corrected.
+    """
+    if shot.audio is None:
+        return
+    start_frame = first_frame_showing(0, plate_rate)
+    editor = None
+    for stem in shot.audio.stems:
+        if not stem.path.is_file():
+            report.warn(
+                f"The audio stem '{stem.label}' is skipped: its file '{stem.path.name}' is missing from the shot folder."
+            )
+            continue
+
+        if editor is None:
+            editor = scene.sequence_editor_create()
+        # Above whatever the sequencer already holds
+        channel = max((strip.channel for strip in editor.strips), default=0) + 1
+        strip = editor.strips.new_sound(
+            name=stem.label, filepath=str(stem.path), channel=channel, frame_start=start_frame
+        )
+        # A file Blender cannot decode still gives a strip, one frame long, around a sound with no rate
+        if strip.sound is None or strip.sound.samplerate <= 0:
+            sound = strip.sound
+            editor.strips.remove(strip)
+            if sound is not None and sound.users == 0:
+                bpy.data.sounds.remove(sound)
+            report.warn(
+                f"The audio stem '{stem.label}' is skipped: its file '{stem.path.name}' could not be read as sound."
+            )
+            continue
+
+        report.sound_strips.append(strip)
+        _report_stem_drift(shot, stem, report)
+
+
 def _build_world(scene, shot: Shot):
     if shot.environment is None:
         return None
@@ -487,6 +557,7 @@ def build_scene(context, shot: Shot, with_compositor: bool = True) -> ImportRepo
         _show_plate(camera, shot, clip, plate_rate, report)
     _import_meshes(context, collection, shot, report)
     _import_avatars(context, collection, shot, plate_rate, report)
+    add_sound_strips(scene, shot, plate_rate, report)
     if _build_world(scene, shot) is None:
         report.warn("The shot carries no lighting, so the world is unchanged. Light the scene by hand.")
     _build_key_light(collection, shot)

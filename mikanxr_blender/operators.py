@@ -36,10 +36,12 @@ class IMPORT_SCENE_OT_mikan_shot(bpy.types.Operator, ImportHelper):
         report = build_scene.build_scene(context, shot, with_compositor=self.with_compositor)
         for warning in report.warnings:
             self.report({"WARNING"}, warning)
+        for info in report.infos:
+            self.report({"INFO"}, info)
         self.report(
             {"INFO"},
-            f"Imported {shot.frame_count} camera frames, {len(report.mesh_roots)} meshes "
-            f"and {len(report.avatars)} avatars from {shot.folder.name}.",
+            f"Imported {shot.frame_count} camera frames, {len(report.mesh_roots)} meshes, "
+            f"{len(report.avatars)} avatars and {len(report.sound_strips)} audio stems from {shot.folder.name}.",
         )
         return {"FINISHED"}
 

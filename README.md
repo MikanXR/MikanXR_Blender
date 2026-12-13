@@ -10,6 +10,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 - A world lit by the take's lighting estimate
 - A sun lamp along the estimate's key light direction, switched off. Switch it on for a harder shadow than the estimate alone gives.
 - Each avatar the take recorded, imported from its VRM model and keyed on the frames of the take: the armature's position, its bones, and its shape keys
+- Each audio stem the take recorded as a sound strip in the scene's sequencer, named by the stem's label, on a channel of its own, starting on the plate's first frame
 - A compositor that multiplies the plate by the Shadow Catcher pass and lays the render over it
 - Cycles with a transparent film, the Standard view transform so the plate keeps its colours, and the scene's resolution, frame rate and frame range set to the take's
 
@@ -30,11 +31,31 @@ Zip the `mikanxr_blender` folder and install the zip from Edit > Preferences > G
 3. Add your character and animate it. One Blender frame is one frame of the plate.
 4. Render the animation. The compositor output is the character over the plate. For your own compositing, save the render layers as multilayer EXR.
 
+## Audio
+
+A take recorded with sound puts an `audio` block in the shot's `shot.json` and one WAV file per stem in the shot folder, under the path the stem's `file` names. A stem is one device: a microphone (`input`) or what a playback device played (`loopback`). A shot without the block has no sound, and the import makes no strips.
+
+Each stem in the block has these members:
+
+- `label`: the stem's name, which the strip takes
+- `kind`: `input` or `loopback`
+- `file`: the WAV file, relative to the shot folder. A stem longer than 4 GB is RF64.
+- `sample_rate`, `channel_count`, `frame_count`: the file's nominal rate, its channels and its length in frames
+- `sample_format`: `s16`, `s24`, `s32` or `f32`
+- `anchors`: `[frame of the stem, time in microseconds of plate time]` pairs, about one a second. Frame 0 of a stem is plate time 0.
+
+The import adds one sound strip per stem to the scene's sequencer. A stem whose file is missing from the folder, or is not sound Blender can read, is skipped with a warning.
+
+A sound device runs on its own clock, so a stem drifts against the plate over a long take. The import does not correct this: a strip plays at its file's nominal rate. For each stem it reports the rate the anchors measure against the nominal one, and how many milliseconds the sound is before or after the picture at the end of the shot. Read it in the Info editor after the import. A frame at 30 fps is 33 ms. When the figure matters, stretch the stem by the ratio of the two rates in an audio editor.
+
+The sound is in a render only when the output is a video with an audio codec. Set Output > Media Type to Video and choose a codec under Encoding > Audio, which starts at No Audio. An image sequence carries no sound. Render > Render Audio writes the mix alone.
+
 ## Known limits
 
 - The lighting estimate is low frequency. It lights matte surfaces well and gives a glossy surface nothing to reflect.
 - Each scene frame is keyed with the camera record of the plate frame Blender shows on it. Where the plate holds a frame, because the take has a gap or runs slower than the movie's stated rate, the camera holds its pose with it. The scene takes the frame rate Blender reads from the plate.
 - The view transform is set to Standard. AgX or Filmic would grade the plate along with the render.
+- An audio stem's drift against the plate is reported and not corrected.
 - Only model stencils are exported. The per-frame occlusion matte is not.
 - An avatar whose model the take does not hold is skipped with a warning. A client does not upload the model of a restricted avatar.
 - A VRM whose license asks for confirmation does not import from a script. Such an avatar is skipped with a warning.
@@ -56,4 +77,4 @@ blender --background --factory-startup --python tests/blender_checks.py
 blender --background --factory-startup --python tests/blender_checks.py -- <shot folder>
 ```
 
-A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on.
+A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length.

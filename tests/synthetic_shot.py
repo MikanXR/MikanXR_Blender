@@ -1,6 +1,7 @@
 """Writes a small shot folder with known contents, for the tests.
 
 Pure Python. The plate is not a real movie: the import warns and carries on without one.
+The audio stems are real WAV files.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ import hashlib
 import json
 import math
 import struct
+import wave
 from pathlib import Path
 
 IMAGE_WIDTH = 1920
@@ -249,7 +251,56 @@ def _write_avatars(folder: Path) -> str:
     return "avatars.json"
 
 
-def write_synthetic_shot(folder, with_lighting=True, with_avatars=True) -> Path:
+# (label, kind, sample rate, channel count, frame count). Each device runs a little off its
+# nominal rate, one slow and one fast.
+AUDIO_STEMS = [
+    ("mic", "input", 48000, 2, 9600),
+    ("desktop", "loopback", 44100, 1, 13230),
+]
+AUDIO_ANCHOR_TIMES_US = [(0, 101000), (0, 149000)]
+
+
+def audio_stem_anchors(index):
+    """Two [frame, time_us] pairs: the stem's start, and half of it at the device's real rate."""
+    _, _, _, _, frame_count = AUDIO_STEMS[index]
+    first_time, second_time = AUDIO_ANCHOR_TIMES_US[index]
+    return [[0, first_time], [frame_count // 2, second_time]]
+
+
+def _write_stem(path: Path, sample_rate: int, channel_count: int, frame_count: int):
+    """A 16 bit PCM WAV holding a 440 Hz tone."""
+    samples = []
+    for frame in range(frame_count):
+        value = int(8000.0 * math.sin(2.0 * math.pi * 440.0 * frame / sample_rate))
+        samples.extend([value] * channel_count)
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(channel_count)
+        handle.setsampwidth(2)
+        handle.setframerate(sample_rate)
+        handle.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+
+
+def _write_audio(folder: Path) -> dict:
+    (folder / "audio").mkdir(parents=True, exist_ok=True)
+    stems = []
+    for index, (label, kind, sample_rate, channel_count, frame_count) in enumerate(AUDIO_STEMS):
+        _write_stem(folder / "audio" / f"{label}.wav", sample_rate, channel_count, frame_count)
+        stems.append(
+            {
+                "label": label,
+                "kind": kind,
+                "file": f"audio/{label}.wav",
+                "sample_rate": sample_rate,
+                "channel_count": channel_count,
+                "sample_format": "s16",
+                "frame_count": frame_count,
+                "anchors": audio_stem_anchors(index),
+            }
+        )
+    return {"stems": stems}
+
+
+def write_synthetic_shot(folder, with_lighting=True, with_avatars=True, with_audio=True) -> Path:
     folder = Path(folder)
     (folder / "meshes").mkdir(parents=True, exist_ok=True)
 
@@ -329,6 +380,9 @@ def write_synthetic_shot(folder, with_lighting=True, with_avatars=True) -> Path:
 
     if with_avatars:
         manifest["avatars"] = _write_avatars(folder)
+
+    if with_audio:
+        manifest["audio"] = _write_audio(folder)
 
     (folder / "shot.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return folder

@@ -7,6 +7,7 @@ lands. With a folder they run on that shot's own camera and meshes. Exits non-ze
 failure.
 """
 
+import dataclasses
 import sys
 import tempfile
 from pathlib import Path
@@ -21,7 +22,13 @@ sys.path.insert(0, str(REPO_ROOT / "tests"))
 
 import synthetic_shot  # noqa: E402
 from mikanxr_blender import build_scene, convert  # noqa: E402
-from mikanxr_blender.shot import avatar_records_by_frame, frame_numbers, load_shot  # noqa: E402
+from mikanxr_blender.shot import (  # noqa: E402
+    ShotAudio,
+    avatar_records_by_frame,
+    first_frame_showing,
+    frame_numbers,
+    load_shot,
+)
 
 PIXEL_TOLERANCE = 0.5
 AVATAR_TOLERANCE = 1.0e-4
@@ -187,6 +194,66 @@ def check_avatar_keying(scene, shot):
     bpy.data.objects.remove(mesh)
 
 
+def check_sound_strips(scene, shot, report):
+    """Each stem whose file the shot holds has a strip of its name, from the frame that shows
+    the plate's first frame, on a channel of its own, as long as the stem."""
+    stems = [stem for stem in shot.audio.stems if stem.path.is_file()] if shot.audio is not None else []
+    editor = scene.sequence_editor
+    strips = [strip for strip in editor.strips if strip.type == "SOUND"] if editor is not None else []
+    check(len(strips) == len(stems), f"expected {len(stems)} sound strips, found {len(strips)}")
+    check(len(report.sound_strips) == len(stems), "the report does not count the sound strips")
+    plate_rate = scene.render.fps / scene.render.fps_base
+    start_frame = first_frame_showing(0, plate_rate)
+    channels = set()
+    for stem in stems:
+        strip = editor.strips.get(stem.label)
+        if strip is None:
+            check(False, f"no sound strip named '{stem.label}'")
+            continue
+        expected_duration = stem.frame_count * plate_rate / stem.sample_rate
+        print(
+            f"sound strip {strip.name}: channel {strip.channel}, frames {strip.left_handle} to {strip.right_handle}, "
+            f"{strip.sound.samplerate} Hz, stem is {expected_duration:.2f} frames"
+        )
+        check(strip.type == "SOUND", f"the strip '{stem.label}' is not a sound strip")
+        check(Path(bpy.path.abspath(strip.sound.filepath)) == stem.path, f"the strip '{stem.label}' plays another file")
+        check(strip.left_handle == start_frame, f"the strip '{stem.label}' starts on {strip.left_handle}, not {start_frame}")
+        check(
+            abs(strip.duration - expected_duration) <= 1.0,
+            f"the strip '{stem.label}' is {strip.duration} frames long, and its stem is {expected_duration:.2f}",
+        )
+        check(strip.sound.samplerate == stem.sample_rate, f"the strip '{stem.label}' has another sample rate")
+        check(strip.channel not in channels, f"the strip '{stem.label}' shares channel {strip.channel}")
+        channels.add(strip.channel)
+        check(
+            any(f"'{stem.label}' ran at" in info for info in report.infos),
+            f"the drift of the stem '{stem.label}' was not reported",
+        )
+
+
+def check_unusable_stems_are_skipped(scene, shot, work_dir):
+    """A stem with no file, and one whose file is not sound, each leave a warning and no strip."""
+    garbage = Path(work_dir) / "shot" / "audio" / "garbage.wav"
+    garbage.write_bytes(b"not a wav")
+    stems = [
+        dataclasses.replace(shot.audio.stems[0], label="absent", path=garbage.with_name("absent.wav")),
+        dataclasses.replace(shot.audio.stems[0], label="garbage", path=garbage),
+    ]
+    before = len(scene.sequence_editor.strips)
+    report = build_scene.ImportReport()
+    build_scene.add_sound_strips(
+        scene, dataclasses.replace(shot, audio=ShotAudio(stems=stems)), scene.render.fps / scene.render.fps_base, report
+    )
+    for warning in report.warnings:
+        print(f"sound strip warning: {warning}")
+    check(len(scene.sequence_editor.strips) == before and not report.sound_strips, "an unusable stem left a strip")
+    check(any("'absent' is skipped" in w and "missing" in w for w in report.warnings), "the missing stem gave no warning")
+    check(
+        any("'garbage' is skipped" in w and "could not be read" in w for w in report.warnings),
+        "the stem that is not sound gave no warning",
+    )
+
+
 def render_looking_along(scene, direction, path):
     """The colour of the world seen along a Blender world direction."""
     camera_data = bpy.data.cameras.new("probe")
@@ -245,13 +312,17 @@ def main():
         report = build_scene.build_scene(bpy.context, shot)
         for warning in report.warnings:
             print(f"warning: {warning}")
+        for info in report.infos:
+            print(f"info: {info}")
 
         check(scene.camera is report.camera, "the scene camera is not the imported one")
         plate_rate = scene.render.fps / scene.render.fps_base
         check(scene.frame_end == max(frame_numbers(shot, plate_rate)), "the frame range does not cover the track")
         check_reprojection(scene, shot, report)
         report_avatars(shot, report)
+        check_sound_strips(scene, shot, report)
         if synthetic:
+            check_unusable_stems_are_skipped(scene, shot, work_dir)
             check_synthetic_mesh_placement(report)
             check_avatar_keying(scene, shot)
             check_environment_orientation(scene, work_dir)

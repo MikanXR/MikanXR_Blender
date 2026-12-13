@@ -21,6 +21,9 @@ AVATARS_FORMAT = "mikan-shot-avatars"
 AVATARS_BINARY_NAME = "avatars.bin"
 MANIFEST_NAME = "shot.json"
 
+AUDIO_STEM_KINDS = ("input", "loopback")
+AUDIO_SAMPLE_FORMATS = ("s16", "s24", "s32", "f32")
+
 # A joint pose on disk: the rotation quaternion (x, y, z, w), then the translation (x, y, z)
 JOINT_POSE_FLOATS = 7
 
@@ -90,6 +93,26 @@ class ShotAvatar:
 
 
 @dataclass
+class AudioStem:
+    label: str
+    # "input" for a recording device, "loopback" for what a playback device played
+    kind: str
+    # The stem's WAV file. The shot may name a file it does not hold.
+    path: Path
+    sample_rate: int
+    channel_count: int
+    sample_format: str
+    frame_count: int
+    # (frame of the stem, time_us in plate time) pairs, in order. Stem frame 0 is plate time 0.
+    anchors: list = field(default_factory=list)
+
+
+@dataclass
+class ShotAudio:
+    stems: list = field(default_factory=list)
+
+
+@dataclass
 class Shot:
     folder: Path
     producer: str
@@ -104,6 +127,8 @@ class Shot:
     lighting: ShotLighting | None = None
     environment: ShotEnvironment | None = None
     avatars: list = field(default_factory=list)
+    # None when the take recorded no sound
+    audio: ShotAudio | None = None
 
     @property
     def frame_count(self) -> int:
@@ -139,13 +164,18 @@ def _require(data: dict, key: str, file_name: str):
     return data[key]
 
 
-def _member_path(folder: Path, relative: str, file_name: str) -> Path:
+def _path_in_folder(folder: Path, relative: str, file_name: str) -> Path:
     if not isinstance(relative, str) or not relative:
         raise ShotError(f"{file_name} names an empty member.")
     candidate = (folder / relative).resolve()
     # A member has to stay inside the shot folder
     if folder.resolve() not in candidate.parents:
         raise ShotError(f"{file_name} names '{relative}', which is outside the shot folder.")
+    return candidate
+
+
+def _member_path(folder: Path, relative: str, file_name: str) -> Path:
+    candidate = _path_in_folder(folder, relative, file_name)
     if not candidate.is_file():
         raise ShotError(f"'{relative}' is missing from the shot folder.")
     return candidate
@@ -327,6 +357,96 @@ def load_avatars(folder: Path, relative: str) -> list:
     return avatars
 
 
+def _positive_int(entry: dict, key: str, label: str) -> int:
+    value = _non_negative_int(entry, key, label)
+    if value == 0:
+        raise ShotError(f"{label} has no valid '{key}'.")
+    return value
+
+
+def _one_of(entry: dict, key: str, allowed: tuple, label: str) -> str:
+    value = entry.get(key)
+    if not isinstance(value, str) or value not in allowed:
+        raise ShotError(f"{label} '{key}' is {value!r}, which is not one of {', '.join(allowed)}.")
+    return value
+
+
+def _read_anchors(entry: dict, label: str) -> list:
+    values = entry.get("anchors", [])
+    if not isinstance(values, list):
+        raise ShotError(f"{label} 'anchors' is not a list.")
+    anchors = []
+    for value in values:
+        if (
+            not isinstance(value, list)
+            or len(value) != 2
+            or not all(isinstance(v, int) and not isinstance(v, bool) for v in value)
+            or value[0] < 0
+        ):
+            raise ShotError(f"{label} 'anchors' holds an entry that is not a [frame, time_us] pair.")
+        # A rate is measured between anchors, so both the frame and the time have to advance
+        if anchors and (value[0] <= anchors[-1][0] or value[1] <= anchors[-1][1]):
+            raise ShotError(f"{label} has anchors out of order.")
+        anchors.append((value[0], value[1]))
+    return anchors
+
+
+def load_audio(folder: Path, block) -> ShotAudio:
+    """The stems that shot.json's audio block names. A stem's file is not required to exist."""
+    if not isinstance(block, dict):
+        raise ShotError(f"{MANIFEST_NAME} has a malformed audio block.")
+    entries = _require(block, "stems", MANIFEST_NAME)
+    if not isinstance(entries, list):
+        raise ShotError(f"{MANIFEST_NAME} audio 'stems' is not a list.")
+
+    audio = ShotAudio()
+    for index, entry in enumerate(entries):
+        label = f"{MANIFEST_NAME} audio stem {index}"
+        if not isinstance(entry, dict):
+            raise ShotError(f"{label} is malformed.")
+        name = entry.get("label")
+        if not isinstance(name, str) or not name:
+            raise ShotError(f"{label} has no valid 'label'.")
+        audio.stems.append(
+            AudioStem(
+                label=name,
+                kind=_one_of(entry, "kind", AUDIO_STEM_KINDS, label),
+                path=_path_in_folder(folder, entry.get("file", ""), MANIFEST_NAME),
+                sample_rate=_positive_int(entry, "sample_rate", label),
+                channel_count=_positive_int(entry, "channel_count", label),
+                sample_format=_one_of(entry, "sample_format", AUDIO_SAMPLE_FORMATS, label),
+                frame_count=_non_negative_int(entry, "frame_count", label),
+                anchors=_read_anchors(entry, label),
+            )
+        )
+    return audio
+
+
+def stem_measured_rate(stem: AudioStem) -> float | None:
+    """Frames of the stem per second of plate time, between its first and last anchor.
+
+    None when the stem has fewer than two anchors.
+    """
+    if len(stem.anchors) < 2:
+        return None
+    (first_frame, first_time), (last_frame, last_time) = stem.anchors[0], stem.anchors[-1]
+    return (last_frame - first_frame) * 1.0e6 / (last_time - first_time)
+
+
+def stem_offset_ms(stem: AudioStem, time_us: int) -> float | None:
+    """How far from its picture the sound recorded at a plate time is heard, in milliseconds,
+    when the stem plays from plate time 0 at its nominal rate.
+
+    Positive is sound after picture. None when the anchors give no rate.
+    """
+    rate = stem_measured_rate(stem)
+    if rate is None:
+        return None
+    first_frame, first_time = stem.anchors[0]
+    frame = first_frame + (time_us - first_time) * rate / 1.0e6
+    return (frame / stem.sample_rate - time_us / 1.0e6) * 1000.0
+
+
 def resolve_shot_folder(path) -> Path:
     """Accepts the folder or its shot.json."""
     path = Path(path)
@@ -401,6 +521,9 @@ def load_shot(path) -> Shot:
 
     if "avatars" in manifest:
         shot.avatars = load_avatars(folder, manifest["avatars"])
+
+    if "audio" in manifest:
+        shot.audio = load_audio(folder, manifest["audio"])
 
     return shot
 
