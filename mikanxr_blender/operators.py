@@ -24,6 +24,20 @@ def _report_import(operator, report: build_scene.ImportReport, shot):
     )
 
 
+_AVATAR_SHADING_ITEMS = [
+    (
+        build_scene.AVATAR_SHADING_TOON,
+        "Toon, lit by the scene",
+        "Give each MToon material of an avatar a Cycles toon material that the scene's lights and world light",
+    ),
+    (
+        build_scene.AVATAR_SHADING_IMPORTED,
+        "As imported",
+        "Keep the materials the VRM add-on makes, which Cycles renders with their own colours whatever the lights do",
+    ),
+]
+
+
 class IMPORT_SCENE_OT_mikan_shot(bpy.types.Operator, ImportHelper):
     """Build a scene from a shot folder exported by MikanXR"""
 
@@ -39,6 +53,12 @@ class IMPORT_SCENE_OT_mikan_shot(bpy.types.Operator, ImportHelper):
         description="Set up the compositor to lay the render over the plate",
         default=True,
     )
+    avatar_shading: EnumProperty(
+        name="Avatar Shading",
+        description="The materials an avatar renders with",
+        items=_AVATAR_SHADING_ITEMS,
+        default=build_scene.AVATAR_SHADING_TOON,
+    )
 
     def execute(self, context):
         try:
@@ -47,7 +67,9 @@ class IMPORT_SCENE_OT_mikan_shot(bpy.types.Operator, ImportHelper):
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
 
-        report = build_scene.build_scene(context, shot, with_compositor=self.with_compositor)
+        report = build_scene.build_scene(
+            context, shot, with_compositor=self.with_compositor, avatar_shading=self.avatar_shading
+        )
         _report_import(self, report, shot)
         return {"FINISHED"}
 
@@ -89,6 +111,12 @@ class IMPORT_SCENE_OT_mikan_recording(bpy.types.Operator, ImportHelper):
         description="Set up each scene's compositor to lay the render over the plate",
         default=True,
     )
+    avatar_shading: EnumProperty(
+        name="Avatar Shading",
+        description="The materials an avatar renders with",
+        items=_AVATAR_SHADING_ITEMS,
+        default=build_scene.AVATAR_SHADING_TOON,
+    )
     all_shots: BoolProperty(
         name="All Shots",
         description="Import every shot the recording holds",
@@ -105,6 +133,7 @@ class IMPORT_SCENE_OT_mikan_recording(bpy.types.Operator, ImportHelper):
         layout = self.layout
         layout.use_property_split = False
         layout.prop(self, "with_compositor")
+        layout.prop(self, "avatar_shading")
         layout.prop(self, "all_shots")
         if not self.all_shots:
             column = layout.column(align=True)
@@ -136,7 +165,9 @@ class IMPORT_SCENE_OT_mikan_recording(bpy.types.Operator, ImportHelper):
 
         for warning in recording.warnings:
             self.report({"WARNING"}, warning)
-        reports = build_scene.build_recording(context, shots, with_compositor=self.with_compositor)
+        reports = build_scene.build_recording(
+            context, shots, with_compositor=self.with_compositor, avatar_shading=self.avatar_shading
+        )
         for shot, report in zip(shots, reports):
             _report_import(self, report, shot)
         self.report(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass, replace
 
 import bpy
 from mathutils import Matrix, Vector
@@ -32,6 +33,10 @@ CATCHER_MATERIAL_NAME = "Mikan Shadow Catcher"
 KEY_LIGHT_NAME = "Mikan Key Light"
 NO_PICTURE_MATERIAL_NAME = "Mikan Shape Without Picture"
 
+# What an avatar's materials are after the import
+AVATAR_SHADING_TOON = "TOON"
+AVATAR_SHADING_IMPORTED = "IMPORTED"
+
 # The scene frame that shows the plate's first frame. A texture movie is timed from it too.
 PLATE_FIRST_FRAME = 1
 
@@ -54,6 +59,9 @@ class ImportReport:
         self.camera = None
         self.mesh_roots = []
         self.avatars = []
+        # The toon materials, and the MToon material each was made from, in the same order
+        self.toon_materials = []
+        self.toon_originals = []
         self.sound_strips = []
         self.shapes = []
         self.lights = []
@@ -336,6 +344,315 @@ def _disable_vrm_extras(armature, objects):
                 modifier.show_render = False
 
 
+@dataclass
+class ToonMaterial:
+    """What a toon material is built from: plain values and images, in MToon's terms.
+
+    The colours are linear factors on their images, and a colour with no image stands alone.
+    alpha_mode is OPAQUE, MASK or BLEND, as glTF names them.
+    """
+
+    name: str
+    base_color: tuple
+    shade_color: tuple
+    shading_shift: float
+    shading_toony: float
+    base_alpha: float = 1.0
+    base_image: object = None
+    shade_image: object = None
+    emissive_color: tuple = (0.0, 0.0, 0.0)
+    emissive_image: object = None
+    alpha_mode: str = "OPAQUE"
+    alpha_cutoff: float = 0.5
+    double_sided: bool = True
+
+
+def _mix_socket(sockets, identifier):
+    # A Mix node has several sockets of one name, so they are picked by identifier
+    return next(socket for socket in sockets if socket.identifier == identifier)
+
+
+def _feed(links, socket, source):
+    """Feeds an input from another node's output, or sets it to a value."""
+    if isinstance(source, bpy.types.NodeSocket):
+        links.new(source, socket)
+    elif isinstance(source, tuple):
+        socket.default_value = (*source[:3], 1.0)
+    else:
+        socket.default_value = source
+
+
+def _mix_colors(tree, blend_type, first, second, location, clamp=False):
+    """The output of a colour Mix node at full factor. first and second are sockets or colours."""
+    node = tree.nodes.new("ShaderNodeMix")
+    node.location = location
+    node.data_type = "RGBA"
+    node.blend_type = blend_type
+    node.clamp_result = clamp
+    _mix_socket(node.inputs, "Factor_Float").default_value = 1.0
+    _feed(tree.links, _mix_socket(node.inputs, "A_Color"), first)
+    _feed(tree.links, _mix_socket(node.inputs, "B_Color"), second)
+    return _mix_socket(node.outputs, "Result_Color")
+
+
+def _toon_lobe(tree, color, size, smooth, location):
+    node = tree.nodes.new("ShaderNodeBsdfToon")
+    node.location = location
+    node.component = "DIFFUSE"
+    node.inputs["Size"].default_value = size
+    node.inputs["Smooth"].default_value = smooth
+    _feed(tree.links, node.inputs["Color"], color)
+    return node.outputs["BSDF"]
+
+
+def _join_shaders(tree, node_type, first, second, location, factor=None):
+    """An Add Shader of two shaders, or a Mix Shader of them by a factor socket or value."""
+    node = tree.nodes.new(node_type)
+    node.location = location
+    shaders = [socket for socket in node.inputs if socket.type == "SHADER"]
+    tree.links.new(first, shaders[0])
+    tree.links.new(second, shaders[1])
+    if factor is not None:
+        _feed(tree.links, node.inputs[0], factor)
+    return node.outputs[0]
+
+
+def _toon_material(description: ToonMaterial, label: str = ""):
+    """A Cycles material that follows the lights in two bands, as MToon's ramp does.
+
+    MToon picks a colour per light by a ramp over the incidence: the base colour where the
+    light is within the ramp, the shade colour past it. Cycles cannot read a light's result
+    back into a colour, so the ramp is two diffuse Toon BSDFs added together:
+
+    - the shade lobe, of size 1, coloured shade image * shade colour. It answers a light
+      anywhere in the hemisphere with one flat value.
+    - the band lobe, with the ramp's size and smooth (convert.toon_size_and_smooth), coloured
+      max(base - shade, 0) * convert.toon_band_factor. Inside the band the two lobes add up to
+      what a size 1 lobe of the base colour gives.
+
+    A size 1 lobe of colour 1 returns the environment's own radiance under uniform light,
+    which is what indirect light should give, so the lobe colours carry no further factor.
+    For one light of irradiance E the same lobe returns E / (2 pi), half of the E / pi MToon
+    gives. That factor of 2 for direct light is in the lights' strength
+    (convert.LIGHT_STRENGTH_SCALE), not in the colours.
+
+    The emissive colour is added as an emission. MASK and BLEND mix with a transparent BSDF
+    by the base alpha, and a material that is not double sided is transparent from behind.
+    """
+    # Named for the material without Blender's numbering, as a relabelled name is
+    material = bpy.data.materials.new(_name(f"{_DUPLICATE_SUFFIX.sub('', description.name)} Toon", label))
+    material.use_backface_culling = not description.double_sided
+    material.diffuse_color = (*description.base_color[:3], 1.0)
+    tree = material.node_tree
+    nodes = tree.nodes
+    nodes.clear()
+
+    # One texture node per image, so a shade image that is the base image is read once
+    pictures = {}
+    for image in (description.base_image, description.shade_image, description.emissive_image):
+        if image is not None and image not in pictures:
+            picture = nodes.new("ShaderNodeTexImage")
+            picture.location = (-1100, 300 - 300 * len(pictures))
+            picture.image = image
+            pictures[image] = picture
+
+    def textured(image, color, location):
+        if image is None:
+            return tuple(color[:3])
+        return _mix_colors(tree, "MULTIPLY", pictures[image].outputs["Color"], tuple(color[:3]), location)
+
+    base = textured(description.base_image, description.base_color, (-800, 300))
+    shade = textured(description.shade_image, description.shade_color, (-800, 50))
+
+    size, smooth = convert.toon_size_and_smooth(description.shading_shift, description.shading_toony)
+    factor = convert.toon_band_factor(size, smooth)
+    difference = _mix_colors(tree, "SUBTRACT", base, shade, (-600, 300), clamp=True)
+    band = _mix_colors(tree, "MULTIPLY", difference, (factor, factor, factor), (-400, 300))
+
+    surface = _join_shaders(
+        tree,
+        "ShaderNodeAddShader",
+        _toon_lobe(tree, shade, 1.0, 0.0, (-200, 50)),
+        _toon_lobe(tree, band, size, smooth, (-200, 300)),
+        (0, 200),
+    )
+
+    if max(description.emissive_color[:3]) > 0.0:
+        emission = nodes.new("ShaderNodeEmission")
+        emission.location = (-200, -200)
+        emission.inputs["Strength"].default_value = 1.0
+        _feed(
+            tree.links,
+            emission.inputs["Color"],
+            textured(description.emissive_image, description.emissive_color, (-800, -200)),
+        )
+        surface = _join_shaders(tree, "ShaderNodeAddShader", surface, emission.outputs["Emission"], (200, 100))
+
+    cut_out = description.alpha_mode in ("MASK", "BLEND")
+    if cut_out or not description.double_sided:
+        transparent = nodes.new("ShaderNodeBsdfTransparent")
+        transparent.location = (200, -200)
+        clear = transparent.outputs["BSDF"]
+    if cut_out:
+        alpha = description.base_alpha
+        if description.base_image is not None:
+            product = nodes.new("ShaderNodeMath")
+            product.location = (-800, -450)
+            product.operation = "MULTIPLY"
+            tree.links.new(pictures[description.base_image].outputs["Alpha"], product.inputs[0])
+            product.inputs[1].default_value = description.base_alpha
+            alpha = product.outputs["Value"]
+        if description.alpha_mode == "MASK":
+            # Nothing below the cutoff, and whole from the cutoff up, the cutoff included
+            below = nodes.new("ShaderNodeMath")
+            below.location = (-600, -450)
+            below.operation = "LESS_THAN"
+            _feed(tree.links, below.inputs[0], alpha)
+            below.inputs[1].default_value = description.alpha_cutoff
+            surface = _join_shaders(
+                tree, "ShaderNodeMixShader", surface, clear, (400, 100), factor=below.outputs["Value"]
+            )
+        else:
+            surface = _join_shaders(tree, "ShaderNodeMixShader", clear, surface, (400, 100), factor=alpha)
+    if not description.double_sided:
+        geometry = nodes.new("ShaderNodeNewGeometry")
+        geometry.location = (400, -200)
+        surface = _join_shaders(
+            tree, "ShaderNodeMixShader", surface, clear, (600, 100), factor=geometry.outputs["Backfacing"]
+        )
+
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.location = (800, 100)
+    tree.links.new(surface, output.inputs["Surface"])
+    return material
+
+
+def _mtoon_description(material):
+    """(description, reason) of a material: the toon description of one the VRM add-on made
+    as MToon, or None with why it cannot be read, or None with no reason for a material that
+    is not MToon.
+
+    This is the one place that reads the VRM add-on's MToon properties. A version of the
+    add-on that names them otherwise must not stop the import, so a property that is not
+    there leaves the material undescribed.
+    """
+    extension = getattr(material, "vrm_addon_extension", None)
+    mtoon = getattr(extension, "mtoon1", None)
+    if mtoon is None or not getattr(mtoon, "enabled", False):
+        return None, ""
+    try:
+        pbr = mtoon.pbr_metallic_roughness
+        toon = mtoon.extensions.vrmc_materials_mtoon
+        # The add-on gives 1 for a file that does not state a strength
+        emissive_strength = mtoon.extensions.khr_materials_emissive_strength.emissive_strength
+        description = ToonMaterial(
+            name=material.name,
+            base_color=tuple(pbr.base_color_factor[:3]),
+            base_alpha=pbr.base_color_factor[3],
+            base_image=pbr.base_color_texture.index.source,
+            shade_color=tuple(toon.shade_color_factor[:3]),
+            shade_image=toon.shade_multiply_texture.index.source,
+            shading_shift=toon.shading_shift_factor,
+            shading_toony=toon.shading_toony_factor,
+            emissive_color=tuple(channel * emissive_strength for channel in mtoon.emissive_factor[:3]),
+            emissive_image=mtoon.emissive_texture.index.source,
+            alpha_mode=mtoon.alpha_mode,
+            alpha_cutoff=mtoon.alpha_cutoff,
+            double_sided=mtoon.double_sided,
+        )
+    except AttributeError as error:
+        return None, f"the VRM add-on's MToon values could not be read ({error})"
+    return description, ""
+
+
+def _texture_images(material):
+    if material.node_tree is None:
+        return set()
+    return {node.image for node in material.node_tree.nodes if node.type == "TEX_IMAGE" and node.image is not None}
+
+
+def apply_toon_shading(objects, report: ImportReport, label: str = "", avatar_name: str = ""):
+    """Gives each MToon material in the objects' slots a toon sibling, and the slots the sibling.
+
+    The glTF importer makes a material once per kind of primitive that uses it, such as with
+    and without vertex colours, and the VRM add-on makes only one of those copies MToon. So a
+    material that is not MToon takes the sibling of the MToon material whose name is the same
+    but for Blender's numbering and whose base image it shows. A material with no such match
+    is left as imported and reported.
+
+    A replaced material is in no slot any more, and a save drops a material nothing uses, so
+    each one is given a fake user to stay in the file.
+    """
+    slots = [slot for obj in objects if obj.type == "MESH" for slot in obj.material_slots if slot.material is not None]
+    materials = list(dict.fromkeys(slot.material for slot in slots))
+
+    # The MToon materials, each with its sibling
+    siblings = {}
+    described = {}
+    unreadable = {}
+    stems = {}
+    for material in materials:
+        description, reason = _mtoon_description(material)
+        if description is None:
+            if reason:
+                unreadable[material] = reason
+            continue
+        described[material] = description
+        # Two MToon materials that differ only by Blender's numbering keep toon materials of
+        # their own, the later ones counted in the name
+        stem = _DUPLICATE_SUFFIX.sub("", description.name)
+        stems[stem] = stems.get(stem, 0) + 1
+        if stems[stem] > 1:
+            description = replace(description, name=f"{stem} {stems[stem]}")
+        siblings[material] = _toon_material(description, label)
+    made = list(siblings.values())
+    report.toon_originals.extend(siblings)
+
+    # The importer's other copies of them
+    left = []
+    for material in materials:
+        if material in siblings:
+            continue
+        if material in unreadable:
+            left.append(f"'{material.name}' ({unreadable[material]})")
+            continue
+        stem = _DUPLICATE_SUFFIX.sub("", material.name)
+        images = _texture_images(material)
+        match = next(
+            (
+                other
+                for other, description in described.items()
+                if _DUPLICATE_SUFFIX.sub("", other.name) == stem
+                and description.base_image is not None
+                and description.base_image in images
+            ),
+            None,
+        )
+        if match is None:
+            left.append(f"'{material.name}' (not MToon)")
+        else:
+            siblings[material] = siblings[match]
+
+    for slot in slots:
+        if slot.material in siblings:
+            slot.material = siblings[slot.material]
+    for material in siblings:
+        material.use_fake_user = True
+
+    report.toon_materials.extend(made)
+    if siblings:
+        report.info(
+            f"{len(siblings)} material(s) of the avatar '{avatar_name}' are replaced by {len(made)} toon material(s), "
+            "which the scene's lights and world light."
+        )
+    if left:
+        report.warn(
+            f"{len(left)} material(s) of the avatar '{avatar_name}' stay as imported and take no light: "
+            + ", ".join(left)
+            + "."
+        )
+
+
 def _bones_parent_first(armature_data):
     order = []
     pending = [bone for bone in armature_data.bones if bone.parent is None]
@@ -443,7 +760,9 @@ def key_avatar(
         )
 
 
-def _import_avatars(context, collection, shot: Shot, plate_rate: float, report: ImportReport, label: str):
+def _import_avatars(
+    context, collection, shot: Shot, plate_rate: float, report: ImportReport, label: str, avatar_shading: str
+):
     for avatar in shot.avatars:
         if avatar.model_path is None:
             report.warn(f"The avatar '{avatar.name}' is skipped: the shot holds no model file for it.")
@@ -466,6 +785,8 @@ def _import_avatars(context, collection, shot: Shot, plate_rate: float, report: 
                 owner.objects.unlink(obj)
             collection.objects.link(obj)
         _disable_vrm_extras(armature, imported)
+        if avatar_shading == AVATAR_SHADING_TOON:
+            apply_toon_shading(imported, report, label, avatar.name)
         context.view_layer.update()
         key_avatar(armature, [obj for obj in imported if obj.type == "MESH"], shot, avatar, plate_rate, report, label)
         report.avatars.append(armature)
@@ -758,27 +1079,37 @@ def _build_key_light(collection, shot: Shot, label: str):
     return light
 
 
-def build_scene(context, shot: Shot, with_compositor: bool = True, scene=None, label: str = "") -> ImportReport:
+def build_scene(
+    context,
+    shot: Shot,
+    with_compositor: bool = True,
+    scene=None,
+    label: str = "",
+    avatar_shading: str = AVATAR_SHADING_TOON,
+) -> ImportReport:
     """Builds the shot into a scene, the context's own when scene is None.
+
+    avatar_shading is AVATAR_SHADING_TOON, which gives an avatar toon materials the scene
+    lights, or AVATAR_SHADING_IMPORTED, which keeps the materials the VRM add-on makes.
 
     label is appended to the names the import gives its datablocks, so the scenes of one
     recording keep names of their own. The importers the build calls link into the context's
     scene and view layer, so the build runs with the target scene in the context.
     """
     if scene is None or scene == context.scene:
-        return _build(context, context.scene, shot, with_compositor, label)
+        return _build(context, context.scene, shot, with_compositor, label, avatar_shading)
     window = context.window
     shown = window.scene if window is not None else None
     try:
         with context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
-            return _build(bpy.context, scene, shot, with_compositor, label)
+            return _build(bpy.context, scene, shot, with_compositor, label, avatar_shading)
     finally:
         # The VRM add-on's import turns the window to the scene it imports into
         if window is not None and window.scene != shown:
             window.scene = shown
 
 
-def _build(context, scene, shot: Shot, with_compositor: bool, label: str) -> ImportReport:
+def _build(context, scene, shot: Shot, with_compositor: bool, label: str, avatar_shading: str) -> ImportReport:
     report = ImportReport()
     report.scene = scene
     report.warnings.extend(shot.warnings)
@@ -797,7 +1128,7 @@ def _build(context, scene, shot: Shot, with_compositor: bool, label: str) -> Imp
     if clip is not None:
         _show_plate(camera, shot, clip, plate_rate, report)
     _import_meshes(context, collection, shot, report, label)
-    _import_avatars(context, collection, shot, plate_rate, report, label)
+    _import_avatars(context, collection, shot, plate_rate, report, label, avatar_shading)
     add_sound_strips(scene, shot, plate_rate, report, label)
     add_shapes(collection, shot, clip.frame_duration if clip is not None else 0, report, label)
     add_lights(collection, shot, plate_rate, report, label)
@@ -813,7 +1144,9 @@ def _build(context, scene, shot: Shot, with_compositor: bool, label: str) -> Imp
     return report
 
 
-def build_recording(context, shots: list, with_compositor: bool = True) -> list:
+def build_recording(
+    context, shots: list, with_compositor: bool = True, avatar_shading: str = AVATAR_SHADING_TOON
+) -> list:
     """One new scene per shot, named after its folder, each built as a single shot import
     builds its scene. Returns the report of each, in the order of shots.
 
@@ -823,7 +1156,9 @@ def build_recording(context, shots: list, with_compositor: bool = True) -> list:
     for shot in shots:
         label = shot.folder.name
         scene = bpy.data.scenes.new(label)
-        reports.append(build_scene(context, shot, with_compositor, scene=scene, label=label))
+        reports.append(
+            build_scene(context, shot, with_compositor, scene=scene, label=label, avatar_shading=avatar_shading)
+        )
     if reports and context.window is not None:
         context.window.scene = reports[0].scene
     return reports

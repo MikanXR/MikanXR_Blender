@@ -14,8 +14,10 @@ import re
 import shutil
 import sys
 import tempfile
+import types
 from pathlib import Path
 
+import bmesh
 import bpy
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Matrix, Vector
@@ -758,6 +760,475 @@ def check_synthetic_lights(shot, report):
     check(all(max(key[1:]) == 0 for key in shot.lights[1].keys), "the synthetic shot has no light that stays dark")
 
 
+def toon_check_scene(name, film_transparent):
+    """A scene of its own for a toon material render, with a white world whose strength the caller sets."""
+    scene = bpy.data.scenes.new(name)
+    scene.render.engine = "CYCLES"
+    scene.render.film_transparent = film_transparent
+    scene.render.use_compositing = False
+    scene.cycles.use_denoising = False
+    scene.render.image_settings.file_format = "OPEN_EXR"
+    world = bpy.data.worlds.new(name)
+    world.use_nodes = True
+    background = next(node for node in world.node_tree.nodes if node.type == "BACKGROUND")
+    background.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    scene.world = world
+    camera_data = bpy.data.cameras.new(name)
+    camera_data.type = "ORTHO"
+    camera = bpy.data.objects.new(name, camera_data)
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    return scene, background.inputs["Strength"]
+
+
+def render_pixels(scene, path):
+    scene.render.filepath = str(path)
+    bpy.ops.render.render(write_still=True, scene=scene.name)
+    image = bpy.data.images.load(str(path), check_existing=False)
+    width, height = image.size
+    pixels = image.pixels[:]
+    bpy.data.images.remove(image)
+    return width, height, pixels
+
+
+def uniform_image(name, rgba):
+    """An image of one colour whose values the shader reads as they are."""
+    image = bpy.data.images.new(name, 4, 4, alpha=True)
+    image.colorspace_settings.name = "Non-Color"
+    image.alpha_mode = "STRAIGHT"
+    image.pixels = list(rgba) * 16
+    return image
+
+
+def check_toon_material_render(work_dir):
+    """A sphere with a toon material under one spot light. Where the light is inside the ramp
+    the sphere shows the base colour, past the ramp the shade colour, each at half of the
+    light's E / pi, the value a Toon BSDF of size 1 returns. With the light off and a uniform
+    world both places show the same colour, between the shade and the base colour."""
+    base = (0.8, 0.5, 0.2)
+    shade = (0.4, 0.2, 0.1)
+    # Whole while N.L >= 0.7, 45.6 degrees, and the shade colour from N.L <= 0.3, 72.5 degrees
+    description = build_scene.ToonMaterial(
+        name="Toon Check",
+        base_color=(0.8, 0.8, 0.8),
+        base_image=uniform_image("toon check base", (1.0, 0.625, 0.25, 1.0)),
+        shade_color=shade,
+        shading_shift=-0.5,
+        shading_toony=0.8,
+    )
+    material = build_scene._toon_material(description)
+    check(material.name == "Toon Check Toon", f"the toon material is named '{material.name}'")
+    lobes = [node for node in material.node_tree.nodes if node.type == "BSDF_TOON"]
+    check(len(lobes) == 2 and all(node.component == "DIFFUSE" for node in lobes), "the toon material is not two diffuse Toon BSDFs")
+    size, smooth = convert.toon_size_and_smooth(-0.5, 0.8)
+    check(
+        sorted((round(n.inputs["Size"].default_value, 4), round(n.inputs["Smooth"].default_value, 4)) for n in lobes)
+        == sorted([(1.0, 0.0), (round(size, 4), round(smooth, 4))]),
+        "the Toon BSDFs do not have the shade lobe's and the ramp's size and smooth",
+    )
+
+    scene, world_strength = toon_check_scene("toon check", film_transparent=False)
+    scene.render.resolution_x = scene.render.resolution_y = 128
+    scene.cycles.samples = 64
+    radius = 0.5
+    mesh = bpy.data.meshes.new("toon check sphere")
+    builder = bmesh.new()
+    bmesh.ops.create_uvsphere(builder, u_segments=96, v_segments=48, radius=radius)
+    builder.to_mesh(mesh)
+    builder.free()
+    mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+    mesh.materials.append(material)
+    sphere = bpy.data.objects.new("toon check sphere", mesh)
+    scene.collection.objects.link(sphere)
+
+    # The light shines down -Z from far above, so the incidence at a point is its angle off +Z.
+    # A spot of 4 pi^2 W gives E / pi = 1 at one meter.
+    light_data = bpy.data.lights.new("toon check light", "SPOT")
+    light_data.spot_size = math.radians(20.0)
+    light_data.spot_blend = 0.0
+    light_data.shadow_soft_size = 0.0
+    light_data.energy = 4.0 * math.pi**2 * 100.0
+    light = bpy.data.objects.new("toon check light", light_data)
+    scene.collection.objects.link(light)
+    light.location = (0.0, 0.0, 10.0)
+
+    # The camera looks from 60 degrees off the light, so it sees both the lit and the shade side
+    toward_camera = Vector((math.sin(math.radians(60.0)), 0.0, math.cos(math.radians(60.0))))
+    camera = scene.camera
+    camera.data.ortho_scale = 1.2
+    camera.location = toward_camera * 5.0
+    camera.rotation_mode = "QUATERNION"
+    camera.rotation_quaternion = toward_camera.to_track_quat("Z", "Y")
+
+    def read(pixels, width, height, incidence_degrees):
+        """The mean colour of the 3 by 3 pixels at the sphere point this far off the light, and the point."""
+        angle = math.radians(incidence_degrees)
+        point = Vector((math.sin(angle), 0.0, math.cos(angle))) * radius
+        with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+            bpy.context.view_layer.update()
+            view = world_to_camera_view(scene, camera, point)
+        column, row = int(view.x * width), int(view.y * height)
+        total = [0.0, 0.0, 0.0, 0.0]
+        for y in range(row - 1, row + 2):
+            for x in range(column - 1, column + 2):
+                offset = 4 * (y * width + x)
+                for channel in range(4):
+                    total[channel] += pixels[offset + channel] / 9.0
+        return total, point
+
+    try:
+        # Under the light alone
+        world_strength.default_value = 0.0
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "toon_lit.exr")
+        lit, lit_point = read(pixels, width, height, 20.0)
+        dark, dark_point = read(pixels, width, height, 81.0)
+        e_over_pis = []
+        for name, found, point, color in (("lit", lit, lit_point, base), ("shade", dark, dark_point, shade)):
+            e_over_pi = light_data.energy / (4.0 * math.pi**2 * (light.location - point).length_squared)
+            e_over_pis.append(e_over_pi)
+            expected = tuple(0.5 * e_over_pi * channel for channel in color)
+            print(f"toon sphere {name}: rgb {tuple(round(c, 4) for c in found[:3])}, expected {tuple(round(c, 4) for c in expected)}")
+            check(found[3] > 0.99, f"the toon sphere is not opaque on its {name} side")
+            check(
+                all(abs(a - b) <= 0.05 * b for a, b in zip(found[:3], expected)),
+                f"the toon sphere's {name} side shows {tuple(round(c, 4) for c in found[:3])}, not {tuple(round(c, 4) for c in expected)}",
+            )
+        for channel in range(3):
+            # The lit point is nearer the light, so each side is taken per unit of its own light
+            ratio = (lit[channel] / e_over_pis[0]) / (dark[channel] / e_over_pis[1]) if dark[channel] > 0.0 else 0.0
+            wanted = base[channel] / shade[channel]
+            check(abs(ratio - wanted) <= 0.03 * wanted, f"the lit side is {ratio:.3f} times the shade side in channel {channel}, not {wanted:.3f}")
+
+        # Under a uniform world alone, of radiance 1
+        light.hide_render = True
+        world_strength.default_value = 1.0
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "toon_world.exr")
+        lit, _ = read(pixels, width, height, 20.0)
+        dark, _ = read(pixels, width, height, 81.0)
+        print(f"toon sphere under the world alone: rgb {tuple(round(c, 4) for c in lit[:3])} and {tuple(round(c, 4) for c in dark[:3])}")
+        for channel in range(3):
+            check(abs(lit[channel] - dark[channel]) <= 0.05 * dark[channel], f"under the world alone the two sides differ in channel {channel}")
+            check(
+                shade[channel] * 0.97 <= lit[channel] <= base[channel] * 1.03,
+                f"under the world alone channel {channel} is {lit[channel]:.4f}, outside the shade and the base colour",
+            )
+    finally:
+        bpy.data.scenes.remove(scene)
+
+
+def check_toon_alpha(work_dir):
+    """A plane seen from in front and from behind: BLEND lets the base alpha through, MASK
+    cuts at the cutoff, and a material that is not double sided is not there from behind."""
+    scene, world_strength = toon_check_scene("toon alpha check", film_transparent=True)
+    world_strength.default_value = 1.0
+    scene.render.resolution_x = scene.render.resolution_y = 8
+    scene.cycles.samples = 64
+    mesh = bpy.data.meshes.new("toon alpha plane")
+    mesh.from_pydata([(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0)], [], [(0, 1, 2, 3)])
+    plane = bpy.data.objects.new("toon alpha plane", mesh)
+    scene.collection.objects.link(plane)
+    camera = scene.camera
+    camera.data.ortho_scale = 1.0
+    camera.location = (0.0, 0.0, 2.0)
+
+    half_clear = uniform_image("toon alpha half", (1.0, 1.0, 1.0, 0.5))
+    values = dict(name="Toon Alpha", base_color=(0.8, 0.8, 0.8), shade_color=(0.5, 0.5, 0.5), shading_shift=0.0, shading_toony=0.9)
+    # (what it is, the description's other members, whether the plane is turned over, the alpha to find)
+    cases = [
+        ("opaque", dict(base_alpha=0.25, base_image=half_clear), False, 1.0),
+        ("blend, image alpha 0.5 by factor 0.5", dict(alpha_mode="BLEND", base_alpha=0.5, base_image=half_clear), False, 0.25),
+        ("blend, factor 0.75 alone", dict(alpha_mode="BLEND", base_alpha=0.75), False, 0.75),
+        ("mask, alpha 0.25 under the cutoff", dict(alpha_mode="MASK", base_alpha=0.5, base_image=half_clear), False, 0.0),
+        ("mask, alpha 0.5 over a cutoff of 0.4", dict(alpha_mode="MASK", base_image=half_clear, alpha_cutoff=0.4), False, 1.0),
+        ("mask, alpha 0.5 at a cutoff of 0.5", dict(alpha_mode="MASK", base_alpha=0.5, alpha_cutoff=0.5), False, 1.0),
+        ("double sided from behind", dict(), True, 1.0),
+        ("single sided from in front", dict(double_sided=False), False, 1.0),
+        ("single sided from behind", dict(double_sided=False), True, 0.0),
+    ]
+    try:
+        for label, members, turned, expected in cases:
+            material = build_scene._toon_material(build_scene.ToonMaterial(**values, **members))
+            check(material.use_backface_culling == (not members.get("double_sided", True)), f"toon alpha, {label}: backface culling does not follow double sided")
+            mesh.materials.clear()
+            mesh.materials.append(material)
+            plane.rotation_euler = (math.pi if turned else 0.0, 0.0, 0.0)
+            width, height, pixels = render_pixels(scene, Path(work_dir) / "toon_alpha.exr")
+            alpha = sum(pixels[3::4]) / (width * height)
+            print(f"toon alpha, {label}: {alpha:.3f}")
+            check(abs(alpha - expected) < 0.04, f"toon alpha, {label}: the render's alpha is {alpha:.3f}, not {expected}")
+            bpy.data.materials.remove(material)
+    finally:
+        bpy.data.scenes.remove(scene)
+
+
+def check_toon_emission(work_dir):
+    """An emissive colour shows with no light at all, and a material without one is black there."""
+    scene, world_strength = toon_check_scene("toon emission check", film_transparent=False)
+    world_strength.default_value = 0.0
+    scene.render.resolution_x = scene.render.resolution_y = 8
+    scene.cycles.samples = 4
+    mesh = bpy.data.meshes.new("toon emission plane")
+    mesh.from_pydata([(-1.0, -1.0, 0.0), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0)], [], [(0, 1, 2, 3)])
+    scene.collection.objects.link(bpy.data.objects.new("toon emission plane", mesh))
+    scene.camera.data.ortho_scale = 1.0
+    scene.camera.location = (0.0, 0.0, 2.0)
+    values = dict(name="Toon Emission", base_color=(0.8, 0.8, 0.8), shade_color=(0.5, 0.5, 0.5), shading_shift=0.0, shading_toony=0.9)
+    glow = uniform_image("toon emission", (0.5, 1.0, 0.25, 1.0))
+    cases = [
+        (dict(), (0.0, 0.0, 0.0)),
+        (dict(emissive_color=(0.2, 0.4, 0.6)), (0.2, 0.4, 0.6)),
+        (dict(emissive_color=(2.0, 0.5, 2.0), emissive_image=glow), (1.0, 0.5, 0.5)),
+    ]
+    try:
+        for members, expected in cases:
+            material = build_scene._toon_material(build_scene.ToonMaterial(**values, **members))
+            mesh.materials.clear()
+            mesh.materials.append(material)
+            width, height, pixels = render_pixels(scene, Path(work_dir) / "toon_emission.exr")
+            found = tuple(sum(pixels[channel::4]) / (width * height) for channel in range(3))
+            print(f"toon emission {members.get('emissive_color', 'none')}: rgb {tuple(round(c, 4) for c in found)}")
+            check(max(abs(a - b) for a, b in zip(found, expected)) < 0.01, f"toon emission: the render shows {found}, not {expected}")
+            bpy.data.materials.remove(material)
+    finally:
+        bpy.data.scenes.remove(scene)
+
+
+def check_toon_variants(work_dir):
+    """An MToon material gets a toon sibling, named without Blender's numbering. A material that
+    is not MToon takes the sibling of the MToon material of its name, the numbering aside, whose
+    base image it shows. Any other is left and named in a warning with why. Each replaced
+    material is kept through a save. The MToon reader is stood in for, so no VRM add-on is needed."""
+
+    def plain(name, image=None):
+        material = bpy.data.materials.new(name)
+        if image is not None:
+            material.node_tree.nodes.new("ShaderNodeTexImage").image = image
+        return material
+
+    cloth_image = uniform_image("variant cloth", (1.0, 1.0, 1.0, 1.0))
+    skin_image = uniform_image("variant skin", (1.0, 1.0, 1.0, 1.0))
+    twin_image = uniform_image("variant twin", (1.0, 1.0, 1.0, 1.0))
+    materials = {
+        # The importer's first copy, and the copy the VRM add-on made MToon
+        "copy": plain("Variant Cloth", cloth_image),
+        "cloth": plain("Variant Cloth.001", cloth_image),
+        # Two MToon materials whose names differ by the numbering alone
+        "skin": plain("Variant Skin", skin_image),
+        "twin": plain("Variant Skin.001", twin_image),
+        # The name of an MToon material with another picture, a picture with another name, and no picture
+        "other picture": plain("Variant Skin.002", cloth_image),
+        "other name": plain("Variant Wing", skin_image),
+        "no picture": plain("Variant Cloth.003"),
+        # An MToon material whose values the reader cannot get
+        "unreadable": plain("Variant Broken", cloth_image),
+    }
+    names = {key: material.name for key, material in materials.items()}
+    check(names["cloth"] == "Variant Cloth.001" and names["twin"] == "Variant Skin.001", "the variant check's materials were renamed")
+    mtoon = {names["cloth"]: cloth_image, names["skin"]: skin_image, names["twin"]: twin_image}
+
+    def describe(material):
+        if material.name == names["unreadable"]:
+            return None, "the VRM add-on's MToon values could not be read (stood in)"
+        if material.name not in mtoon:
+            return None, ""
+        description = build_scene.ToonMaterial(
+            name=material.name, base_color=(0.8, 0.8, 0.8), base_image=mtoon[material.name],
+            shade_color=(0.5, 0.5, 0.5), shading_shift=0.0, shading_toony=0.9,
+        )
+        return description, ""
+
+    objects = []
+    slot_keys = (
+        ("variant body", ("skin", "cloth", "other name", "twin")),
+        ("variant coat", ("copy", "other picture", "no picture", "unreadable")),
+    )
+    for name, keys in slot_keys:
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)], [], [(0, 1, 2)])
+        for key in keys:
+            mesh.materials.append(materials[key])
+        objects.append(bpy.data.objects.new(name, mesh))
+    # An object that is not a mesh is passed over
+    objects.append(bpy.data.objects.new("variant empty", None))
+
+    reader = build_scene._mtoon_description
+    build_scene._mtoon_description = describe
+    report = build_scene.ImportReport()
+    try:
+        build_scene.apply_toon_shading(objects, report, "variant shot", "Variant")
+    finally:
+        build_scene._mtoon_description = reader
+    print_report(report)
+
+    found = [[slot.material.name for slot in obj.material_slots] for obj in objects[:2]]
+    skin_toon, twin_toon, cloth_toon = (
+        "Variant Skin Toon (variant shot)", "Variant Skin 2 Toon (variant shot)", "Variant Cloth Toon (variant shot)"
+    )
+    expected = [
+        [skin_toon, cloth_toon, "Variant Wing", twin_toon],
+        [cloth_toon, "Variant Skin.002", "Variant Cloth.003", "Variant Broken"],
+    ]
+    check(found == expected, f"the slots hold {found}, not {expected}")
+    check([m.name for m in report.toon_materials] == [skin_toon, cloth_toon, twin_toon], f"the report holds the toon materials {[m.name for m in report.toon_materials]}")
+    check(len(set(report.toon_materials)) == 3, "two MToon materials of one name share a toon material")
+    check(report.toon_originals == [materials["skin"], materials["cloth"], materials["twin"]], "the report does not hold each toon material's original")
+    check(any("4 material(s)" in info and "3 toon material(s)" in info for info in report.infos), "the replaced materials were not counted")
+    left = [w for w in report.warnings if "stay as imported" in w]
+    check(
+        len(left) == 1
+        and all(f"'{name}' (not MToon)" in left[0] for name in ("Variant Wing", "Variant Skin.002", "Variant Cloth.003"))
+        and "'Variant Broken' (the VRM add-on's MToon values could not be read" in left[0],
+        "the materials left alone were not named in one warning, each with why",
+    )
+
+    # A replaced material is in no slot, and only its fake user keeps it through a save
+    replaced = ("copy", "cloth", "skin", "twin")
+    for key, material in materials.items():
+        check(material.use_fake_user == (key in replaced), f"'{material.name}' has the wrong fake user setting")
+        check(key not in replaced or material.users == 1, f"'{material.name}' is replaced and has {material.users} users")
+    saved = Path(work_dir) / "toon_originals.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(saved), copy=True)
+    with bpy.data.libraries.load(str(saved)) as (data_from, _):
+        in_file = set(data_from.materials)
+    print(f"toon originals in the saved file: {sorted(name for name in in_file if name.startswith('Variant'))}")
+    for key in replaced:
+        check(names[key] in in_file, f"the replaced material '{names[key]}' is not in the saved file")
+
+    for obj in objects:
+        data = obj.data
+        bpy.data.objects.remove(obj)
+        if data is not None:
+            bpy.data.meshes.remove(data)
+    for material in list(materials.values()) + report.toon_materials:
+        bpy.data.materials.remove(material)
+
+
+def check_mtoon_reader():
+    """The MToon reader gives nothing and no reason for a material that is not MToon, and
+    nothing with a reason, not an error, for an MToon material whose values are not where it
+    looks for them."""
+    material = bpy.data.materials.new("reader check")
+    check(build_scene._mtoon_description(material) == (None, ""), "a material that is not MToon was described")
+    bpy.data.materials.remove(material)
+    renamed = types.SimpleNamespace(
+        name="reader check", vrm_addon_extension=types.SimpleNamespace(mtoon1=types.SimpleNamespace(enabled=True))
+    )
+    description, reason = build_scene._mtoon_description(renamed)
+    print(f"mtoon reader on an add-on it does not know: {reason}")
+    check(description is None and "could not be read" in reason, "an MToon material with other property names was not left with a reason")
+
+
+def avatar_slots(scene, armature):
+    return [
+        slot
+        for obj in scene.objects
+        if obj.type == "MESH" and obj.find_armature() == armature
+        for slot in obj.material_slots
+        if slot.material is not None
+    ]
+
+
+def has_toon_lobes(material):
+    return material.node_tree is not None and any(node.type == "BSDF_TOON" for node in material.node_tree.nodes)
+
+
+def check_toon_against_mtoon(toon, original):
+    """A toon material holds what its original's MToon properties say, read here a second time:
+    the images, the colour factors, and the ramp as size and smooth. The original is kept."""
+    mtoon = original.vrm_addon_extension.mtoon1
+    extension = mtoon.extensions.vrmc_materials_mtoon
+    check(original.use_fake_user, f"'{original.name}' is replaced and has no fake user")
+
+    nodes = toon.node_tree.nodes
+    base_image = mtoon.pbr_metallic_roughness.base_color_texture.index.source
+    shade_image = extension.shade_multiply_texture.index.source
+    emissive = mtoon.extensions.khr_materials_emissive_strength.emissive_strength * max(mtoon.emissive_factor)
+    wanted = {image for image in (base_image, shade_image) if image is not None}
+    if emissive > 0.0 and mtoon.emissive_texture.index.source is not None:
+        wanted.add(mtoon.emissive_texture.index.source)
+    images = {node.image for node in nodes if node.type == "TEX_IMAGE"}
+    check(images == wanted, f"'{toon.name}' reads the images {sorted(i.name for i in images)}, not {sorted(i.name for i in wanted)}")
+
+    size, smooth = convert.toon_size_and_smooth(extension.shading_shift_factor, extension.shading_toony_factor)
+    lobes = sorted(
+        (node.inputs["Size"].default_value, node.inputs["Smooth"].default_value) for node in nodes if node.type == "BSDF_TOON"
+    )
+    check(
+        len(lobes) == 2 and all(abs(a - b) < 1.0e-5 for found, lobe in zip(lobes, sorted([(1.0, 0.0), (size, smooth)])) for a, b in zip(found, lobe)),
+        f"'{toon.name}' has the lobes {lobes}, not size {size:.4f} and smooth {smooth:.4f} beside the shade lobe",
+    )
+
+    # The colours the texture colours are multiplied by: the base, the shade, and the band factor
+    factors = [
+        tuple(next(s for s in node.inputs if s.identifier == "B_Color").default_value)[:3]
+        for node in nodes
+        if node.type == "MIX" and node.blend_type == "MULTIPLY"
+    ]
+    band = convert.toon_band_factor(size, smooth)
+    for name, color in (
+        ("base colour", tuple(mtoon.pbr_metallic_roughness.base_color_factor)[:3]),
+        ("shade colour", tuple(extension.shade_color_factor)),
+        ("band factor", (band, band, band)),
+    ):
+        check(
+            any(max(abs(a - b) for a, b in zip(factor, color)) < 1.0e-5 for factor in factors),
+            f"'{toon.name}' multiplies by {factors}, with no {name} {tuple(round(c, 4) for c in color)}",
+        )
+    check(toon.use_backface_culling == (not mtoon.double_sided), f"'{toon.name}' does not follow its original's double sided")
+    transparent = any(node.type == "BSDF_TRANSPARENT" for node in nodes)
+    check(transparent == (mtoon.alpha_mode != "OPAQUE" or not mtoon.double_sided), f"'{toon.name}' is transparent or not against its original's alpha mode {mtoon.alpha_mode}")
+    print(f"toon material {toon.name}: from {original.name}, size {size:.4f}, smooth {smooth:.4f}, {len(images)} image(s)")
+
+
+def check_avatar_toon_shading(scene, report):
+    """With the VRM add-on's import: no slot of an avatar holds an MToon material, each toon
+    material is in a slot, and a slot holds a toon material or one a warning names."""
+    check(report.toon_materials, f"{scene.name}: the avatars got no toon material")
+    for material in report.toon_materials:
+        check(has_toon_lobes(material) and build_scene._mtoon_description(material)[0] is None, f"'{material.name}' is not a toon material of the import's own")
+    left = " ".join(w for w in report.warnings if "stay as imported" in w)
+    used = set()
+    for armature in report.avatars:
+        slots = avatar_slots(scene, armature)
+        check(slots, f"{armature.name} has no mesh with a material")
+        for slot in slots:
+            material = slot.material
+            used.add(material)
+            check(build_scene._mtoon_description(material)[0] is None, f"{armature.name}: a slot still holds the MToon material '{material.name}'")
+            check(material in report.toon_materials or f"'{material.name}'" in left, f"{armature.name}: '{material.name}' is neither a toon material nor reported")
+    check(all(material in used for material in report.toon_materials), f"{scene.name}: a toon material is in no slot")
+    check(len(report.toon_originals) == len(report.toon_materials), f"{scene.name}: the toon materials and their originals do not pair up")
+    for toon, original in zip(report.toon_materials, report.toon_originals):
+        check_toon_against_mtoon(toon, original)
+    print(f"avatar shading {scene.name}: {len(report.toon_materials)} toon materials in the slots of {len(report.avatars)} avatar(s)")
+
+
+def check_avatar_shading_as_imported(shot):
+    """The same shot built with the avatar's shading as imported keeps every slot's material."""
+    scene = bpy.data.scenes.new("as imported check")
+    report = build_scene.build_scene(
+        bpy.context, shot, with_compositor=False, scene=scene, label="as imported check",
+        avatar_shading=build_scene.AVATAR_SHADING_IMPORTED,
+    )
+    check(not report.toon_materials, "as imported: the report holds toon materials")
+    slots = [slot for armature in report.avatars for slot in avatar_slots(scene, armature)]
+    check(slots, "as imported: the avatar has no mesh with a material")
+    check(not any(has_toon_lobes(slot.material) for slot in slots), "as imported: a slot holds a toon material")
+    check(any(build_scene._mtoon_description(slot.material)[0] is not None for slot in slots), "as imported: no slot holds an MToon material")
+    print(f"avatar shading as imported: {len(slots)} slots keep the VRM add-on's materials")
+    bpy.data.scenes.remove(scene)
+
+
+def check_real_avatar_shading(shots, reports):
+    """Runs where the import made avatars, which takes the VRM add-on and so a session
+    started without --factory-startup."""
+    with_avatars = [(shot, report) for shot, report in zip(shots, reports) if report.avatars]
+    for shot, report in with_avatars:
+        check_avatar_toon_shading(report.scene, report)
+    if with_avatars:
+        check_avatar_shading_as_imported(with_avatars[0][0])
+
+
 def check_imported_shot(scene, shot, report):
     """What every import is checked for: the camera, the frame range, the reprojection, the
     avatars, the sound strips, the lights and the shapes."""
@@ -800,6 +1271,7 @@ def check_recording_names(shots, reports):
                 named.append(obj.animation_data.action)
         for obj in report.lights:
             named.extend([obj.data, obj.data.animation_data.action])
+        named.extend(report.toon_materials)
         for datablock in named:
             check(
                 label in datablock.name and not re.search(r"\.\d{3}$", datablock.name),
@@ -826,6 +1298,7 @@ def check_recording(path):
     check_recording_names(shots, reports)
     if bpy.context.window is not None and reports:
         check(bpy.context.window.scene is reports[0].scene, "the window does not show the first shot's scene")
+    check_real_avatar_shading(shots, reports)
     return shots, reports
 
 
@@ -842,7 +1315,9 @@ def check_synthetic_recording(work_dir):
     operators.register()
     try:
         before = set(bpy.data.scenes)
-        result = bpy.ops.import_scene.mikan_recording(filepath=str(manifest), all_shots=False, shots={names[1]})
+        result = bpy.ops.import_scene.mikan_recording(
+            filepath=str(manifest), all_shots=False, shots={names[1]}, avatar_shading=build_scene.AVATAR_SHADING_IMPORTED
+        )
         made = [scene for scene in bpy.data.scenes if scene not in before]
         check(result == {"FINISHED"}, f"the recording operator returned {result}")
         check([scene.name for scene in made] == [names[1]], f"the operator made the scenes {[s.name for s in made]}")
@@ -893,6 +1368,8 @@ def main():
             report = build_scene.build_scene(bpy.context, shot)
             print_report(report)
             check_imported_shot(scene, shot, report)
+            if not synthetic:
+                check_real_avatar_shading([shot], [report])
             if synthetic:
                 check_synthetic_lights(shot, report)
                 check_light_keys_follow_the_camera(scene, shot)
@@ -902,6 +1379,11 @@ def main():
                 check_unusable_stems_are_skipped(scene, shot, work_dir)
                 check_synthetic_mesh_placement(report)
                 check_avatar_keying(scene, shot)
+                check_toon_material_render(work_dir)
+                check_toon_alpha(work_dir)
+                check_toon_emission(work_dir)
+                check_toon_variants(work_dir)
+                check_mtoon_reader()
                 check_environment_orientation(scene, work_dir)
                 check_synthetic_recording(work_dir)
 

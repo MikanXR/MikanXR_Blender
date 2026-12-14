@@ -9,7 +9,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 - The take's occlusion meshes as shadow catchers, so they take the character's shadow and hide whatever stands behind them
 - A world lit by the take's lighting estimate
 - A sun lamp along the estimate's key light direction, switched off. Switch it on for a harder shadow than the estimate alone gives.
-- Each avatar the take recorded, imported from its VRM model and keyed on the frames of the take: the armature's position, its bones, and its shape keys
+- Each avatar the take recorded, imported from its VRM model and keyed on the frames of the take: the armature's position, its bones, and its shape keys. Its MToon materials are replaced by toon materials that the scene's lights and world light in Cycles.
 - Each quad shape the scene drew as a plane that plays the shape's texture movie, such as a browser window shown on a panel in the room
 - Each DMX spot light of the scene's stage as a spot light, with its colour and power keyed on the frames they changed
 - Each audio stem the take recorded as a sound strip in the scene's sequencer, named by the stem's label, on a channel of its own, starting on the plate's first frame
@@ -29,7 +29,7 @@ Zip the `mikanxr_blender` folder and install the zip from Edit > Preferences > G
 ## Use
 
 1. In MikanXR, run the scene's Export Shot for Blender function. The scene's camera has to play an aligned track camera take. The folder lands in the project's `exports` folder.
-2. In Blender, choose File > Import > Mikan Shot and pick the folder's `shot.json`.
+2. In Blender, choose File > Import > Mikan Shot and pick the folder's `shot.json`. The import options are Composite Over Plate, which sets up the compositor, and Avatar Shading, described under [Avatar shading](#avatar-shading).
 3. Add your character and animate it. One Blender frame is one frame of the plate.
 4. Render the animation. The compositor output is the character over the plate. For your own compositing, save the render layers as multilayer EXR.
 
@@ -53,6 +53,7 @@ Choose File > Import > Mikan Recording and pick the folder's `recording.json`. T
 The import options:
 
 - Composite Over Plate: as for a single shot, for every scene
+- Avatar Shading: as for a single shot, for every scene
 - All Shots: on by default. Switch it off to list the recording's shots and tick the ones to import.
 
 A shot that `recording.json` lists and whose folder is missing is skipped with a warning, since a shot can fail to record. One shot folder in a recording also imports on its own through File > Import > Mikan Shot.
@@ -141,11 +142,26 @@ lumens = max_wattage * lumens_per_watt * largest byte / 255
 Power in watts = lumens / 683 * 2 / (1 - cos(cone angle / 2)) * LIGHT_STRENGTH_SCALE
 ```
 
-Blender's Power is radiant watts, the light given off, and not the electrical watts a fixture is rated at, which is why the lumens are divided by 683 lumens per watt. Blender does not gather a spot light's power into its cone: the Power is that of a light shining all round, and the cone keeps only its share. A real fixture puts all its lumens inside its cone, so the import raises the Power by the sphere over the cone's share of it, the last factor. The example light above, 24.9 lumens in a cone of 90 degrees, comes to 0.249 W. A light that was dark for the whole shot is made with a Power of 0.
+Blender's Power is radiant watts, the light given off, and not the electrical watts a fixture is rated at, which is why the lumens are divided by 683 lumens per watt. Blender does not gather a spot light's power into its cone: the Power is that of a light shining all round, and the cone keeps only its share. A real fixture puts all its lumens inside its cone, so the import raises the Power by the sphere over the cone's share of it, the last factor. The example light above, 24.9 lumens in a cone of 90 degrees, comes to 0.249 W before the scale and gets 1.74 W. A light that was dark for the whole shot is made with a Power of 0.
 
-`LIGHT_STRENGTH_SCALE` is 1. 683 lumens per watt holds for green light alone, and the Blender manual's own table of bulbs (an 800 lumen bulb at 2.1 W) works out near 380.
+`LIGHT_STRENGTH_SCALE` is 7. It is not derived: it was fitted against MikanStudio's live picture of one take, so that the avatar's head under a white light preset renders about as bright with the import's toon materials as MikanStudio drew it. A factor of 2 of it belongs to the toon material, which returns half of what MToon does for one light. The rest covers what the formula leaves out. 683 lumens per watt holds for green light alone, and the Blender manual's own table of bulbs (an 800 lumen bulb at 2.1 W) works out near 380.
 
 So the powers are a starting point, not a match, and the scale is the knob to turn. To make every light brighter or dimmer, change `LIGHT_STRENGTH_SCALE` in the add-on's `convert.py` before the import, or scale the keyframes of Power in the Graph Editor after it.
+
+## Avatar shading
+
+The VRM add-on builds an avatar's MToon materials for EEVEE. In Cycles they render as an emission of their texture, so an avatar shows the same colours whatever the lights do. The import option Avatar Shading chooses what the avatar renders with:
+
+- Toon, lit by the scene: the default. Each MToon material of the avatar gets a new material named after it, `<name> Toon`, and the avatar's material slots take the new one. The name leaves out a number Blender added, so `Clothing.001` gets `Clothing Toon`.
+- As imported: the slots keep the materials the VRM add-on made.
+
+A toon material follows the lights in two bands, as MToon's ramp does. Where a light reaches a surface within the ramp, the surface shows its base colour. Past the ramp, and all the way round to the edge of the light's side, it shows its shade colour. The material is two diffuse Toon BSDF nodes added together: one as wide as the hemisphere in the shade colour, and one with the ramp's size and smoothness in the base colour less the shade colour. Both colours come from the MToon material's textures and factors, and the ramp from its shading shift and toony. The emissive texture and colour are added as an emission. The alpha modes mask and blend make the surface transparent by the base colour's alpha, and a material that is not double sided is not seen from behind.
+
+The world lights the avatar too, and so does anything else in the scene that gives light. A light's colour tints the avatar.
+
+The import leaves the materials it replaced in the file. Nothing uses them any more, so each gets a fake user, which keeps it through a save. To go back to one, pick it in the mesh's material slot in place of its `Toon` material. A toon material is an ordinary node material, and the VRM add-on does not rebuild it.
+
+A model can come in with two copies of one material, such as `Clothing` and `Clothing.001`, of which the VRM add-on makes only one MToon. The other copy takes the same toon material when it shows the same base texture. A material that is not MToon and is no such copy stays as imported, and the import names it in a warning.
 
 ## Known limits
 
@@ -156,6 +172,15 @@ So the powers are a starting point, not a match, and the scale is the knob to tu
 - Only model stencils are exported. The per-frame occlusion matte is not.
 - The lighting estimate was taken from the real set, which the real fixtures were already lighting. The world and the imported spot lights can therefore count the same light twice. Lower the world's strength or the lights' power to taste.
 - A light that moved during the shot stays where it stood when the shot began.
+- `LIGHT_STRENGTH_SCALE` was fitted on one take with one avatar. Another stage or model may want another value.
+- A part of the avatar in the avatar's own shadow gets the world's light only. MikanStudio's shader gives it the shade colour under the light.
+- The world lights both bands of a toon material. MikanStudio's shader puts indirect light on the base colour alone, evened out by the material's GI equalization.
+- A toon material fades from the base to the shade colour evenly over the angle, where MToon fades evenly over the cosine. The band's edge is as soft as the render's sampling makes it.
+- A toon material does not carry MToon's rim light, matcap, shading shift texture, normal map, texture transform, UV animation or outline. The outline modifiers stay off.
+- A material of an avatar that is not MToon, and is not a copy of one that is, does not react to the lights. Neither does an MToon material whose values the import cannot read from the VRM add-on, which another version of the add-on could cause. The import names each in a warning.
+- A toon material reads its textures with Blender's default filter and the mesh's active UV map. The texture's own sampler filter and its texture coordinate set are not carried.
+- Where a material's shade colour is brighter than its base colour, the lit band shows the shade colour, not the base.
+- A light behind a surface gives it nothing. MikanStudio's shader gives it the shade colour.
 - Only spot lights are imported. Pixel grids are not exported.
 - Only quad shapes are imported. A texture movie is opaque, so a picture with transparent parts shows them as the movie's colour. A plane shows its picture as an emission and takes no light.
 - An avatar whose model the take does not hold is skipped with a warning. A client does not upload the model of a restricted avatar.
@@ -180,3 +205,11 @@ blender --background --factory-startup --python tests/blender_checks.py -- <reco
 ```
 
 A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length. Its shapes include one of each case: a quad whose movie the checks write through Blender's own encoder, a second quad sharing that movie, one whose movie is missing, one without a picture, one naming a texture the shot does not list, and a shape of an unknown kind. The checks hold each plane's corners to the shot's camera as they hold the meshes, read the picture back from a render on two frames, and check the material's movie and its timing. The synthetic recording has two shots of different lengths that share one mesh in `shared/meshes`. The first has the avatar, with its model in `shared/avatars`, and the audio stems. Both carry the shapes, and the checks hold that each scene plays a movie image of its own, so each keeps its own timing. The synthetic shots also carry three lights: a spot that changes colour, goes dark and comes back, a spot that is dark throughout, and a light of an unknown kind. The checks hold each spot's place, that its -Z points along the shot's light direction, its cone, and its colour and power on every frame, half a frame before each key included. A second pass keys a light on a take whose plate holds a frame, and holds that each key waits for the frame the camera is keyed on, and that keys past the last plate frame land on the last frame with one warning.
+
+The toon material is checked without the VRM add-on, from a description written by hand. A sphere under one spot light must show the base colour where the light is inside the ramp and the shade colour past it, each at the value the light's strength predicts, and one colour all over under a uniform world with the light off. A plane holds the alpha modes, the single sided case and the emission. The rule for a model's material copies is held on materials made by hand.
+
+`--factory-startup` leaves the VRM add-on off, so a shot or recording with avatars imports without them. To check the avatars of a real take, toon materials included, enable the VRM add-on in Blender and run the check without the flag:
+
+```
+blender --background --python tests/blender_checks.py -- <recording folder>/recording.json
+```

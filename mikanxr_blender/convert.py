@@ -95,8 +95,11 @@ LUMENS_PER_RADIANT_WATT = 683.0
 
 # Multiplies every imported light's power. It is the knob to turn to tune the lights against
 # the live look, since the lumens to watts step is nominal and the environment may already
-# hold some of the same light.
-LIGHT_STRENGTH_SCALE = 1.0
+# hold some of the same light. The value was fitted against MikanStudio's picture of one
+# take: the avatar's head under a white preset, rendered with the import's toon materials,
+# is as bright as in the live composite near 7. A factor of 2 of it is the toon material's:
+# a Toon BSDF of size 1 returns half of what MToon gives for one light.
+LIGHT_STRENGTH_SCALE = 7.0
 
 # A spot light is at full strength inside a cone whose angle is this share of the outer cone's
 SPOT_INNER_CONE = 0.8
@@ -163,6 +166,44 @@ def spot_blend_for_inner_cone(spot_size, inner_cone=SPOT_INNER_CONE):
     cos_outer = math.cos(spot_size * 0.5)
     cos_inner = math.cos(spot_size * 0.5 * inner_cone)
     return (cos_inner - cos_outer) / (1.0 - cos_outer)
+
+
+def toon_size_and_smooth(shading_shift, shading_toony):
+    """An MToon ramp's shading shift and toony as a Cycles Toon BSDF's (size, smooth).
+
+    MToon takes the base colour where a light's N.L is at least 1 - toony - shift, the shade
+    colour where it is at most -1 + toony - shift, and blends between the two. A diffuse Toon
+    BSDF is whole while the light is within size * 90 degrees of the normal and fades to
+    nothing over the next smooth * 90 degrees. So size is the angle of the first threshold
+    and smooth the angle between the two, both over 90 degrees.
+
+    A light behind the surface lights nothing in Cycles, so both angles stop at 90 degrees.
+    The fade is linear in the angle, where MToon's is linear in N.L.
+    """
+    lit = math.acos(min(max(1.0 - shading_toony - shading_shift, -1.0), 1.0))
+    dark = math.acos(min(max(-1.0 + shading_toony - shading_shift, -1.0), 1.0))
+    quarter = math.pi * 0.5
+    lit = min(lit, quarter)
+    dark = min(max(dark, lit), quarter)
+    return lit / quarter, (dark - lit) / quarter
+
+
+def toon_band_factor(size, smooth):
+    """What a diffuse Toon BSDF's colour is multiplied by so that it answers a light as a
+    Toon BSDF of size 1 does: 1 - cos((size + smooth) * 90 degrees).
+
+    Measured in Cycles 5.1 against a Diffuse BSDF under one spot light: a diffuse Toon BSDF
+    is flat inside its cone and its energy is normalised by the cone, so for a light whose
+    irradiance at normal incidence is E it returns
+
+        (E / pi) * colour * 0.5 / (1 - cos((size + smooth) * 90 degrees))
+
+    Size 1 returned 0.500 of the Diffuse BSDF's value at normal incidence at every angle,
+    size 0.806 with smooth 0.131 returned 0.555 out to 70 degrees, and size 0.5 returned
+    1.708. A narrow lobe is that much brighter than a wide one, and this factor takes the
+    difference out, so a lobe of size 1 and a narrower lobe add up colour by colour.
+    """
+    return 1.0 - math.cos(min(size + smooth, 1.0) * math.pi * 0.5)
 
 
 def lens_from_intrinsics(fx, image_width):

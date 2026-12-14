@@ -931,7 +931,13 @@ def test_a_light_with_no_cone_angle_or_range_loads(tmp_path):
     )
 
 
-def test_light_colour_is_the_bytes_over_the_largest_and_power_follows_the_lumens():
+@pytest.fixture
+def unscaled_lights(monkeypatch):
+    """The lights' powers as the formula gives them, without the fitted tuning constant."""
+    monkeypatch.setattr(convert, "LIGHT_STRENGTH_SCALE", 1.0)
+
+
+def test_light_colour_is_the_bytes_over_the_largest_and_power_follows_the_lumens(unscaled_lights):
     # A cone of 180 degrees is half the sphere, so the point light it is cut from has twice the lumens
     color, watts = convert.light_color_and_watts(255, 180, 120, 0.3, 83.0, 180.0)
     assert color == pytest.approx((1.0, 180 / 255, 120 / 255))
@@ -943,7 +949,7 @@ def test_light_colour_is_the_bytes_over_the_largest_and_power_follows_the_lumens
     assert watts == pytest.approx(24.9 * (128 / 255) / 683.0 * 2.0)
 
 
-def test_light_power_puts_the_lumens_inside_the_cone():
+def test_light_power_puts_the_lumens_inside_the_cone(unscaled_lights):
     # The cone's share of the sphere times the point light's lumens is the fixture's lumens
     for cone_angle in (10.0, 90.0, 120.0):
         _, watts = convert.light_color_and_watts(255, 255, 255, 0.3, 83.0, cone_angle)
@@ -954,7 +960,7 @@ def test_light_power_puts_the_lumens_inside_the_cone():
     assert watts == pytest.approx(0.24894, abs=1.0e-5)
 
 
-def test_light_power_takes_the_cone_angle_blender_takes():
+def test_light_power_takes_the_cone_angle_blender_takes(unscaled_lights):
     _, wide = convert.light_color_and_watts(255, 255, 255, 1.0, 683.0, 270.0)
     assert wide == pytest.approx(2.0)
     _, narrow = convert.light_color_and_watts(255, 255, 255, 1.0, 683.0, 0.1)
@@ -972,7 +978,7 @@ def test_a_black_key_is_black_with_no_power():
     assert convert.light_color_and_watts(0, 0, 0, 0.3, 83.0, 90.0) == ((0.0, 0.0, 0.0), 0.0)
 
 
-def test_light_power_scales_with_the_tuning_constant(monkeypatch):
+def test_light_power_scales_with_the_tuning_constant(monkeypatch, unscaled_lights):
     _, watts = convert.light_color_and_watts(255, 255, 255, 1.0, 683.0, 180.0)
     assert watts == pytest.approx(2.0)
     monkeypatch.setattr(convert, "LIGHT_STRENGTH_SCALE", 2.5)
@@ -1035,3 +1041,61 @@ def test_spot_blend_ends_full_strength_on_the_inner_cone(cone_angle):
     cos_half = math.cos(size / 2.0)
     full_from = cos_half + (1.0 - cos_half) * blend
     assert math.degrees(math.acos(full_from)) == pytest.approx(cone_angle / 2.0 * convert.SPOT_INNER_CONE)
+
+
+def test_toon_ramp_of_the_measured_model_maps_to_its_size_and_smooth():
+    # Shift -0.2 and toony 0.9: whole while N.L >= 0.3, the shade colour from N.L <= 0.1
+    size, smooth = convert.toon_size_and_smooth(-0.2, 0.9)
+    assert size == pytest.approx(math.degrees(math.acos(0.3)) / 90.0)
+    assert size + smooth == pytest.approx(math.degrees(math.acos(0.1)) / 90.0)
+    assert size == pytest.approx(0.806, abs=5.0e-4)
+    assert smooth == pytest.approx(0.1305, abs=5.0e-4)
+    assert convert.toon_band_factor(size, smooth) == pytest.approx(0.9)
+
+
+def test_toon_ramp_at_toony_1_is_a_hard_step():
+    # Both thresholds are N.L = -shift, so nothing fades
+    size, smooth = convert.toon_size_and_smooth(-0.5, 1.0)
+    assert size == pytest.approx(60.0 / 90.0)
+    assert smooth == pytest.approx(0.0, abs=1.0e-12)
+    assert convert.toon_size_and_smooth(0.0, 1.0) == pytest.approx((1.0, 0.0))
+
+
+def test_toon_ramp_stops_at_the_normal_and_at_the_horizon():
+    # Whole only past N.L = 1.5, which no light reaches: no whole cone, a fade from the normal
+    size, smooth = convert.toon_size_and_smooth(-1.0, 0.5)
+    assert size == 0.0
+    assert smooth == pytest.approx(math.degrees(math.acos(0.5)) / 90.0)
+    # Whole from N.L = -0.5, behind the surface, where Cycles lights nothing
+    assert convert.toon_size_and_smooth(1.0, 0.5) == (1.0, 0.0)
+    # The fade ends behind the surface, so it is cut at the horizon
+    size, smooth = convert.toon_size_and_smooth(0.0, 0.5)
+    assert size == pytest.approx(60.0 / 90.0)
+    assert size + smooth == pytest.approx(1.0)
+    # Thresholds past 1 and -1 are held there
+    assert convert.toon_size_and_smooth(-5.0, 1.0) == (0.0, 0.0)
+    assert convert.toon_size_and_smooth(5.0, 1.0) == (1.0, 0.0)
+
+
+def _toon_lobe_response(size, smooth):
+    """A diffuse Toon BSDF's radiance inside its cone, per unit of colour and of E / pi, as measured."""
+    return 0.5 / (1.0 - math.cos(min(size + smooth, 1.0) * math.pi / 2.0))
+
+
+@pytest.mark.parametrize("shift, toony", [(-0.2, 0.9), (-0.5, 1.0), (0.0, 0.5), (0.3, 0.7)])
+def test_toon_lobes_add_up_to_the_base_colour_inside_the_band(shift, toony):
+    base = (0.8, 0.6, 0.3)
+    shade = (0.6, 0.3, 0.3)
+    size, smooth = convert.toon_size_and_smooth(shift, toony)
+    factor = convert.toon_band_factor(size, smooth)
+    for base_channel, shade_channel in zip(base, shade):
+        band_channel = max(base_channel - shade_channel, 0.0) * factor
+        lit = shade_channel * _toon_lobe_response(1.0, 0.0) + band_channel * _toon_lobe_response(size, smooth)
+        # What a size 1 lobe of the base colour returns
+        assert lit == pytest.approx(base_channel * _toon_lobe_response(1.0, 0.0))
+
+
+def test_toon_band_factor_is_1_for_a_lobe_as_wide_as_the_hemisphere():
+    assert convert.toon_band_factor(1.0, 0.0) == pytest.approx(1.0)
+    assert convert.toon_band_factor(0.9, 0.5) == pytest.approx(1.0)
+    assert convert.toon_band_factor(0.5, 0.0) == pytest.approx(1.0 - math.cos(math.pi / 4.0))
