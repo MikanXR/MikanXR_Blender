@@ -54,6 +54,12 @@ def check(condition, message):
         print(f"FAIL {message}")
 
 
+
+
+def same_power(found, expected):
+    """Whether two light powers in watts agree to what a 32 bit float holds of them."""
+    # Blender stores a light's power as a 32 bit float, which above 1000 W steps by 1.2e-4
+    return abs(found - expected) <= 1.0e-7 + 1.0e-6 * abs(expected)
 def evaluated_at(scene, number):
     """The scene's evaluated depsgraph on a frame. The scene need not be the context's."""
     with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
@@ -652,7 +658,7 @@ def check_lights(scene, shot, report):
                     # Half a frame before a key the light still shows the key before it
                     color, energy = light_at(scene, obj, number - 1, subframe=0.5)
                     check(
-                        max(abs(a - b) for a, b in zip(color, held[0])) < 1.0e-5 and abs(energy - held[1]) < 1.0e-7,
+                        max(abs(a - b) for a, b in zip(color, held[0])) < 1.0e-5 and same_power(energy, held[1]),
                         f"{obj.name}: the light eases into its key on frame {number}",
                     )
             held = expected
@@ -661,7 +667,7 @@ def check_lights(scene, shot, report):
                 max(abs(a - b) for a, b in zip(color, expected[0])) < 1.0e-5,
                 f"{obj.name} frame {number}: the colour is {tuple(round(c, 4) for c in color)}, not {tuple(round(c, 4) for c in expected[0])}",
             )
-            check(abs(energy - expected[1]) < 1.0e-7, f"{obj.name} frame {number}: the power is {energy:.6f} W, not {expected[1]:.6f} W")
+            check(same_power(energy, expected[1]), f"{obj.name} frame {number}: the power is {energy:.6f} W, not {expected[1]:.6f} W")
             frames_checked += 1
         first_color, first_watts = light_values(light, light.keys[0][1:])
         dark = all(max(key[1:]) == 0 for key in light.keys)
