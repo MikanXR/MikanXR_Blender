@@ -1,16 +1,16 @@
 # CLAUDE.md
 
-Guidance for Claude Code when working in this repository. MikanXR_Blender is a Blender extension that imports a shot folder (format `mikan-shot`) written by the MikanXR editor and builds a Cycles scene from it. The format is defined by MikanXR's `docs/reference/shot-export.md`. This repo only reads it.
+Guidance for Claude Code when working in this repository. MikanXR_Blender is a Blender extension that imports a shot folder (format `mikan-shot`, versions 1 and 2) written by the MikanXR editor and builds a Cycles scene from it, or a recording folder (format `mikan-recording`) and builds one scene per shot. The format is defined by MikanXR's `docs/reference/shot-export.md`. This repo only reads it.
 
 ## Layout
 
 - `mikanxr_blender/`: the extension, the folder that gets zipped
-	- `shot.py`: parses and validates the folder. No `bpy`.
+	- `shot.py`: parses and validates a shot folder and a recording's `recording.json`. No `bpy`.
 	- `convert.py`: every conversion between Mikan and Blender. No `bpy`.
-	- `build_scene.py`: makes the camera, plate, meshes, avatars, sound strips, world and key light
+	- `build_scene.py`: makes the camera, plate, meshes, avatars, sound strips, world and key light, into the context's scene or one given, and a recording's scenes
 	- `compositor.py`: the default plate composite
-	- `operators.py`: File > Import > Mikan Shot
-- `tests/`: `test_shot.py` (pytest), `blender_checks.py` (headless Blender), `synthetic_shot.py` (the fixture both use, with one avatar whose model is not a VRM and two audio stems that are real WAV files)
+	- `operators.py`: File > Import > Mikan Shot and File > Import > Mikan Recording
+- `tests/`: `test_shot.py` (pytest), `blender_checks.py` (headless Blender), `synthetic_shot.py` (the fixture both use, with one avatar whose model is not a VRM and two audio stems that are real WAV files, and a recording of two version 2 shots sharing one mesh in `shared/meshes`)
 
 ## Rules
 
@@ -21,7 +21,9 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - The VRM add-on (extension id `vrm`, VRM Add-on for Blender) is an optional dependency for avatars. It is reached only through its operator `bpy.ops.import_scene.vrm` and the RNA properties it registers, never by importing its modules. Its absence is detected with `"vrm" in dir(bpy.ops.import_scene)` and turns into a warning.
 - An avatar's model space is the recording client's (glTF axes, facing -Z). `convert.MODEL_TO_IMPORTED` is where the VRM add-on's import puts it in Blender, and the avatar keying reads every bone through it. Joint poses are relative to the avatar root, not the parent.
 - A change to anything that places the camera, a mesh, or the environment is not done until `tests/blender_checks.py` passes in headless Blender.
-- A newer `mikan-shot` version than the add-on knows is refused with a message, never read on a guess.
+- A newer `mikan-shot` or `mikan-recording` version than the add-on knows is refused with a message, never read on a guess.
+- A member path resolves inside the shot folder, or, for a version 2 shot only, inside the `shared` folder beside it. `shot._path_in_folder` is the one place that rule lives.
+- A recording's shot is built into a scene of its own by `build_scene.build_scene(..., scene=, label=)`. The label, the shot folder's name, ends every datablock name the import gives, and an importer's names are relabelled the same way. An empty label leaves the single shot import's names as they were.
 
 ## Facts found by experiment
 
@@ -41,6 +43,11 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - Blender 5.1 reads a 32 bit float WAV at 96 kHz and an RF64 WAV (checked with a small file that has the RF64 header, not one past 4 GB).
 - A sound strip needs no scene audio setting to play or to mix down. A render carries sound only when the output is a video and `render.ffmpeg.audio_codec` is not `NONE`, which is its default. The import leaves the output settings alone.
 
+- The glTF and VRM import operators link into the context's scene and view layer. `context.temp_override(scene=, view_layer=)` points them at another scene, headless included (a background session has a window). The VRM import also turns the window to that scene, so `build_scene` puts the window back.
+- A scene that is not the window's is not flushed back to its original objects on `frame_set`. `blender_checks.py` reads a recording scene's camera and meshes from the depsgraph that `evaluated_depsgraph_get()` gives under an override for that scene.
+- A dynamic `EnumProperty` with `ENUM_FLAG` takes its value from `bpy.ops` keyword arguments in either order against `filepath`, so the recording operator's shot list can be set from a script.
+- Removing a scene leaves its objects, actions and worlds in the file until `bpy.data.orphans_purge`, and a later import of the same shot then numbers its names.
+
 ## Facts found by reading the VRM add-on (version 4.2.2)
 
 - It imports through Blender's glTF importer with `guess_original_bind_pose=False`, so bones rest at the file's node transforms, and every bone has `use_connect` off. The bone heuristic (`FORTUNE` for VRM 0.x, `BLENDER` for 1.0) changes a bone's own axes, not its head.
@@ -54,6 +61,7 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 ```
 python -m pytest tests
 blender --background --factory-startup --python tests/blender_checks.py
+blender --background --factory-startup --python tests/blender_checks.py -- <recording folder>/recording.json
 ```
 
 ## Writing

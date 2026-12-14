@@ -50,7 +50,7 @@ def _rewrite_manifest(folder, change):
 
 def test_refuses_a_newer_version(tmp_path):
     folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
-    _rewrite_manifest(folder, lambda m: m.update(version=2))
+    _rewrite_manifest(folder, lambda m: m.update(version=3))
     with pytest.raises(shot_module.ShotError, match="Update the add-on"):
         shot_module.load_shot(folder)
 
@@ -548,3 +548,163 @@ def test_pixel_aspect_is_square_for_matching_focal_lengths():
     assert convert.pixel_aspect_from_intrinsics(1450.0, 1450.0) == (1.0, 1.0)
     x, y = convert.pixel_aspect_from_intrinsics(1000.0, 1020.0)
     assert (x, y) == (pytest.approx(1.02), 1.0)
+
+
+def _recording(tmp_path):
+    return synthetic_shot.write_synthetic_recording(tmp_path / "recording")
+
+
+def _first_shot_folder(recording):
+    return recording / synthetic_shot.RECORDING_SHOTS[0][0]
+
+
+def test_loads_a_version_2_shot_of_a_recording(tmp_path):
+    recording = _recording(tmp_path)
+    shot = shot_module.load_shot(_first_shot_folder(recording))
+    shared = (recording / "shared").resolve()
+    assert shot.version == 2
+    assert shot.recording_id == synthetic_shot.RECORDING_ID
+    assert shot.shot_index == 0
+    assert (shot.scene_name, shot.scene_id) == ("SCN_DeskGuest", 2206)
+    assert shared in shot.meshes[0].path.parents and shot.meshes[0].path.is_file()
+    assert shared in shot.avatars[0].model_path.parents and shot.avatars[0].model_path.is_file()
+    assert shot.frame_count == synthetic_shot.FRAME_COUNT
+    assert len(shot.audio.stems) == len(synthetic_shot.AUDIO_STEMS)
+
+
+def test_the_shots_of_a_recording_share_one_mesh(tmp_path):
+    recording = _recording(tmp_path)
+    paths = [shot_module.load_shot(recording / name).meshes[0].path for name, *_ in synthetic_shot.RECORDING_SHOTS]
+    assert paths[0] == paths[1]
+
+
+def test_a_version_1_shot_keeps_no_recording_keys(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
+    assert shot.version == 1
+    assert (shot.recording_id, shot.shot_index, shot.scene_name, shot.scene_id) == ("", None, "", None)
+
+
+def _rewrite_mesh_file(folder, relative):
+    _rewrite_manifest(folder, lambda m: m["meshes"][0].update(file=relative))
+
+
+def test_a_version_2_shot_refuses_a_sibling_other_than_shared(tmp_path):
+    recording = _recording(tmp_path)
+    folder = _first_shot_folder(recording)
+    (recording / "other").mkdir()
+    (recording / "other" / "table.glb").write_bytes(b"x")
+    _rewrite_mesh_file(folder, "../other/table.glb")
+    with pytest.raises(shot_module.ShotError, match="outside the shot folder"):
+        shot_module.load_shot(folder)
+
+
+def test_a_version_2_shot_refuses_a_shared_folder_further_up(tmp_path):
+    recording = _recording(tmp_path)
+    folder = _first_shot_folder(recording)
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "table.glb").write_bytes(b"x")
+    _rewrite_mesh_file(folder, "../../shared/table.glb")
+    with pytest.raises(shot_module.ShotError, match="outside the shot folder"):
+        shot_module.load_shot(folder)
+
+
+def test_a_version_2_shot_refuses_a_path_out_of_shared(tmp_path):
+    recording = _recording(tmp_path)
+    folder = _first_shot_folder(recording)
+    (recording / "outside.glb").write_bytes(b"x")
+    _rewrite_mesh_file(folder, "../shared/../outside.glb")
+    with pytest.raises(shot_module.ShotError, match="outside the shot folder"):
+        shot_module.load_shot(folder)
+
+
+def test_a_version_1_shot_refuses_the_shared_folder(tmp_path):
+    recording = _recording(tmp_path)
+    folder = _first_shot_folder(recording)
+    _rewrite_manifest(folder, lambda m: m.update(version=1))
+    with pytest.raises(shot_module.ShotError, match="outside the shot folder"):
+        shot_module.load_shot(folder)
+
+
+def test_a_missing_shared_member_is_named_as_shared(tmp_path):
+    recording = _recording(tmp_path)
+    for mesh in (recording / "shared" / "meshes").iterdir():
+        mesh.unlink()
+    with pytest.raises(shot_module.ShotError, match="missing from the recording's shared folder"):
+        shot_module.load_shot(_first_shot_folder(recording))
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda m: m.update(recording=7), "'recording' is not a string"),
+        (lambda m: m.update(shot_index=-1), "no valid 'shot_index'"),
+        (lambda m: m.update(scene="SCN_DeskGuest"), "malformed scene"),
+        (lambda m: m.update(scene={"name": 3}), "scene 'name' is not a string"),
+        (lambda m: m.update(scene={"name": "a", "id": [1]}), "scene 'id' is not a number or a string"),
+    ],
+)
+def test_refuses_malformed_recording_keys(tmp_path, change, message):
+    folder = _first_shot_folder(_recording(tmp_path))
+    _rewrite_manifest(folder, change)
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_shot(folder)
+
+
+def test_loads_the_synthetic_recording_in_shot_order(tmp_path):
+    folder = _recording(tmp_path)
+    recording = shot_module.load_recording(folder / "recording.json")
+    assert recording.recording_id == synthetic_shot.RECORDING_ID
+    assert recording.producer == "synthetic"
+    assert recording.warnings == []
+    assert [shot.name for shot in recording.shots] == [name for name, *_ in synthetic_shot.RECORDING_SHOTS]
+    assert [shot.shot_index for shot in recording.shots] == [0, 1]
+    assert [shot.scene for shot in recording.shots] == ["SCN_DeskGuest", "SCN_Wide"]
+    assert [shot.frame_count for shot in recording.shots] == [count for _, _, _, count, _ in synthetic_shot.RECORDING_SHOTS]
+    assert recording.shots[0].folder == (folder / "shot_01_SCN_DeskGuest").resolve()
+    assert recording.shots[0].frame_rate == pytest.approx(1.0e6 / synthetic_shot.FRAME_PERIOD_US)
+
+
+def _rewrite_recording(folder, change):
+    path = folder / "recording.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    change(manifest)
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_a_missing_shot_folder_is_skipped_with_a_warning(tmp_path):
+    folder = _recording(tmp_path)
+    _rewrite_recording(folder, lambda m: m["shots"].append(dict(m["shots"][0], folder="shot_03_SCN_Gone", shot_index=2)))
+    recording = shot_module.load_recording(folder)
+    assert [shot.shot_index for shot in recording.shots] == [0, 1]
+    assert len(recording.warnings) == 1 and "shot_03_SCN_Gone" in recording.warnings[0]
+
+
+def test_refuses_a_shot_folder_without_a_shot_json(tmp_path):
+    folder = _recording(tmp_path)
+    (folder / "shot_02_SCN_Wide" / "shot.json").unlink()
+    with pytest.raises(shot_module.ShotError, match="holds no shot.json"):
+        shot_module.load_recording(folder)
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda m: m.update(format="mikan-shot"), "not a mikan-recording file"),
+        (lambda m: m.update(version=2), "Update the add-on"),
+        (lambda m: m.pop("shots"), "no 'shots'"),
+        (lambda m: m.update(shots={}), "'shots' is not a list"),
+        (lambda m: m["shots"].append("shot_03"), "shot 2 is malformed"),
+        (lambda m: m["shots"][0].pop("shot_index"), "no valid 'shot_index'"),
+        (lambda m: m["shots"][0].update(folder=""), "no valid 'folder'"),
+        (lambda m: m["shots"][0].update(folder="../elsewhere"), "not a folder of the recording's own"),
+        (lambda m: m["shots"][0].update(folder="shot_02_SCN_Wide/audio"), "not a folder of the recording's own"),
+        (lambda m: m["shots"][0].update(frame_rate="30"), "no valid 'frame_rate'"),
+        (lambda m: m["shots"].append(dict(m["shots"][0])), "more than once"),
+        (lambda m: m.update(recording_id=5), "'recording_id' is not a string"),
+    ],
+)
+def test_refuses_a_malformed_recording(tmp_path, change, message):
+    folder = _recording(tmp_path)
+    _rewrite_recording(folder, change)
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_recording(folder)

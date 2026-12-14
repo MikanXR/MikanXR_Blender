@@ -1,4 +1,5 @@
-"""Reads a Mikan shot folder (format "mikan-shot", version 1).
+"""Reads a Mikan shot folder (format "mikan-shot", versions 1 and 2) and a recording folder
+(format "mikan-recording", version 1) that holds several shots.
 
 Pure Python with no bpy import, so it runs under plain pytest.
 Everything returned is in Mikan's world space: right handed, +Y up, -Z forward, meters.
@@ -14,7 +15,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 SHOT_FORMAT = "mikan-shot"
-SHOT_VERSION = 1
+SHOT_VERSION = 2
+RECORDING_FORMAT = "mikan-recording"
+RECORDING_VERSION = 1
+RECORDING_MANIFEST_NAME = "recording.json"
+# The folder beside a recording's shot folders that holds the members its shots share
+SHARED_FOLDER_NAME = "shared"
 POSE_TRACK_FORMAT = "mikan-pose-track"
 LIGHTING_FORMAT = "mikan-shot-lighting"
 AVATARS_FORMAT = "mikan-shot-avatars"
@@ -129,6 +135,13 @@ class Shot:
     avatars: list = field(default_factory=list)
     # None when the take recorded no sound
     audio: ShotAudio | None = None
+    version: int = 1
+    # Set when the shot is one of a recording's: the recording's id, the shot's place in it,
+    # and the scene it recorded
+    recording_id: str = ""
+    shot_index: int | None = None
+    scene_name: str = ""
+    scene_id: int | str | None = None
 
     @property
     def frame_count(self) -> int:
@@ -164,20 +177,30 @@ def _require(data: dict, key: str, file_name: str):
     return data[key]
 
 
-def _path_in_folder(folder: Path, relative: str, file_name: str) -> Path:
+def shared_folder(folder: Path, version: int) -> Path | None:
+    """The folder a shot may reach outside its own: a version 2 shot's sibling shared folder."""
+    if version < 2:
+        return None
+    return folder.resolve().parent / SHARED_FOLDER_NAME
+
+
+def _path_in_folder(folder: Path, relative: str, file_name: str, shared: Path | None = None) -> Path:
     if not isinstance(relative, str) or not relative:
         raise ShotError(f"{file_name} names an empty member.")
     candidate = (folder / relative).resolve()
-    # A member has to stay inside the shot folder
-    if folder.resolve() not in candidate.parents:
+    # A member has to stay inside the shot folder, or inside the recording's shared folder
+    # when the shot has one
+    roots = [folder.resolve()] if shared is None else [folder.resolve(), shared]
+    if not any(root in candidate.parents for root in roots):
         raise ShotError(f"{file_name} names '{relative}', which is outside the shot folder.")
     return candidate
 
 
-def _member_path(folder: Path, relative: str, file_name: str) -> Path:
-    candidate = _path_in_folder(folder, relative, file_name)
+def _member_path(folder: Path, relative: str, file_name: str, shared: Path | None = None) -> Path:
+    candidate = _path_in_folder(folder, relative, file_name, shared)
     if not candidate.is_file():
-        raise ShotError(f"'{relative}' is missing from the shot folder.")
+        where = "the recording's shared folder" if shared is not None and shared in candidate.parents else "the shot folder"
+        raise ShotError(f"'{relative}' is missing from {where}.")
     return candidate
 
 
@@ -254,7 +277,7 @@ def _joint_poses(flat: list, joint_count: int) -> list:
     return [tuple(flat[i * JOINT_POSE_FLOATS : (i + 1) * JOINT_POSE_FLOATS]) for i in range(joint_count)]
 
 
-def _read_avatar_entry(folder: Path, entry, index: int, file_name: str):
+def _read_avatar_entry(folder: Path, entry, index: int, file_name: str, shared: Path | None):
     """One avatar of avatars.json, and where its records sit in avatars.bin."""
     label = f"{file_name} avatar {index}"
     if not isinstance(entry, dict):
@@ -283,7 +306,7 @@ def _read_avatar_entry(folder: Path, entry, index: int, file_name: str):
         name=str(entry.get("name") or f"Avatar {index}"),
         client_id=str(entry.get("client_id", "")),
         model_sha256=str(entry.get("model_sha256", "")),
-        model_path=None if model is None else _member_path(folder, model, file_name),
+        model_path=None if model is None else _member_path(folder, model, file_name, shared),
         joint_names=joint_names,
         joint_parents=list(parents),
         rest_pose=_joint_poses(rest, joint_count),
@@ -324,16 +347,16 @@ def _read_avatar_records(avatar: ShotAvatar, data: bytes, record_count: int, rec
     return end
 
 
-def load_avatars(folder: Path, relative: str) -> list:
+def load_avatars(folder: Path, relative: str, shared: Path | None = None) -> list:
     """The avatars that avatars.json names, with their records from avatars.bin."""
-    table_path = _member_path(folder, relative, MANIFEST_NAME)
+    table_path = _member_path(folder, relative, MANIFEST_NAME, shared)
     table = _read_json(table_path)
     _check_format(table, AVATARS_FORMAT, 1, table_path.name)
     entries = _require(table, "avatars", table_path.name)
     if not isinstance(entries, list):
         raise ShotError(f"{table_path.name} 'avatars' is not a list.")
 
-    binary_path = _member_path(folder, AVATARS_BINARY_NAME, table_path.name)
+    binary_path = _member_path(folder, AVATARS_BINARY_NAME, table_path.name, shared)
     try:
         data = binary_path.read_bytes()
     except OSError as error:
@@ -343,7 +366,7 @@ def load_avatars(folder: Path, relative: str) -> list:
     blocks = []
     for index, entry in enumerate(entries):
         label = f"{table_path.name} avatar {index}"
-        avatar, record_count, record_offset = _read_avatar_entry(folder, entry, index, table_path.name)
+        avatar, record_count, record_offset = _read_avatar_entry(folder, entry, index, table_path.name, shared)
         end = _read_avatar_records(avatar, data, record_count, record_offset, label)
         if record_count:
             blocks.append((record_offset, end, label))
@@ -391,7 +414,7 @@ def _read_anchors(entry: dict, label: str) -> list:
     return anchors
 
 
-def load_audio(folder: Path, block) -> ShotAudio:
+def load_audio(folder: Path, block, shared: Path | None = None) -> ShotAudio:
     """The stems that shot.json's audio block names. A stem's file is not required to exist."""
     if not isinstance(block, dict):
         raise ShotError(f"{MANIFEST_NAME} has a malformed audio block.")
@@ -411,7 +434,7 @@ def load_audio(folder: Path, block) -> ShotAudio:
             AudioStem(
                 label=name,
                 kind=_one_of(entry, "kind", AUDIO_STEM_KINDS, label),
-                path=_path_in_folder(folder, entry.get("file", ""), MANIFEST_NAME),
+                path=_path_in_folder(folder, entry.get("file", ""), MANIFEST_NAME, shared),
                 sample_rate=_positive_int(entry, "sample_rate", label),
                 channel_count=_positive_int(entry, "channel_count", label),
                 sample_format=_one_of(entry, "sample_format", AUDIO_SAMPLE_FORMATS, label),
@@ -447,6 +470,30 @@ def stem_offset_ms(stem: AudioStem, time_us: int) -> float | None:
     return (frame / stem.sample_rate - time_us / 1.0e6) * 1000.0
 
 
+def _read_recording_keys(manifest: dict, shot: Shot):
+    """The keys a shot written as part of a recording carries. Each is optional."""
+    recording_id = manifest.get("recording", "")
+    if not isinstance(recording_id, str):
+        raise ShotError(f"{MANIFEST_NAME} 'recording' is not a string.")
+    shot.recording_id = recording_id
+
+    if "shot_index" in manifest:
+        shot.shot_index = _non_negative_int(manifest, "shot_index", MANIFEST_NAME)
+
+    if "scene" in manifest:
+        scene = manifest["scene"]
+        if not isinstance(scene, dict):
+            raise ShotError(f"{MANIFEST_NAME} has a malformed scene.")
+        name = scene.get("name", "")
+        scene_id = scene.get("id")
+        if not isinstance(name, str):
+            raise ShotError(f"{MANIFEST_NAME} scene 'name' is not a string.")
+        if scene_id is not None and (isinstance(scene_id, bool) or not isinstance(scene_id, (int, str))):
+            raise ShotError(f"{MANIFEST_NAME} scene 'id' is not a number or a string.")
+        shot.scene_name = name
+        shot.scene_id = scene_id
+
+
 def resolve_shot_folder(path) -> Path:
     """Accepts the folder or its shot.json."""
     path = Path(path)
@@ -462,6 +509,8 @@ def load_shot(path) -> Shot:
 
     manifest = _read_json(folder / MANIFEST_NAME)
     _check_format(manifest, SHOT_FORMAT, SHOT_VERSION, MANIFEST_NAME)
+    version = manifest["version"]
+    shared = shared_folder(folder, version)
 
     width = int(_require(manifest, "image_width", MANIFEST_NAME))
     height = int(_require(manifest, "image_height", MANIFEST_NAME))
@@ -477,16 +526,18 @@ def load_shot(path) -> Shot:
         image_width=width,
         image_height=height,
         frame_rate=float(manifest.get("frame_rate", 0.0) or 0.0),
-        plate_path=_member_path(folder, _require(manifest, "plate", MANIFEST_NAME), MANIFEST_NAME),
+        plate_path=_member_path(folder, _require(manifest, "plate", MANIFEST_NAME), MANIFEST_NAME, shared),
+        version=version,
     )
+    _read_recording_keys(manifest, shot)
 
-    camera_path = _member_path(folder, _require(manifest, "camera", MANIFEST_NAME), MANIFEST_NAME)
+    camera_path = _member_path(folder, _require(manifest, "camera", MANIFEST_NAME), MANIFEST_NAME, shared)
     shot.frames = load_camera_track(camera_path)
 
     for index, entry in enumerate(manifest.get("meshes", [])):
         if not isinstance(entry, dict):
             raise ShotError(f"{MANIFEST_NAME} mesh {index} is malformed.")
-        mesh_path = _member_path(folder, entry.get("file", ""), MANIFEST_NAME)
+        mesh_path = _member_path(folder, entry.get("file", ""), MANIFEST_NAME, shared)
         shot.meshes.append(
             ShotMesh(
                 name=str(entry.get("name") or mesh_path.stem),
@@ -497,7 +548,7 @@ def load_shot(path) -> Shot:
         )
 
     if "lighting" in manifest:
-        lighting_path = _member_path(folder, manifest["lighting"], MANIFEST_NAME)
+        lighting_path = _member_path(folder, manifest["lighting"], MANIFEST_NAME, shared)
         lighting = _read_json(lighting_path)
         _check_format(lighting, LIGHTING_FORMAT, 1, lighting_path.name)
         direction = lighting.get("key_light_direction_world", [0.0, 0.0, 0.0])
@@ -514,18 +565,128 @@ def load_shot(path) -> Shot:
         if not isinstance(environment, dict):
             raise ShotError(f"{MANIFEST_NAME} has a malformed environment.")
         shot.environment = ShotEnvironment(
-            path=_member_path(folder, environment.get("file", ""), MANIFEST_NAME),
+            path=_member_path(folder, environment.get("file", ""), MANIFEST_NAME, shared),
             width=int(environment.get("width", 0)),
             height=int(environment.get("height", 0)),
         )
 
     if "avatars" in manifest:
-        shot.avatars = load_avatars(folder, manifest["avatars"])
+        shot.avatars = load_avatars(folder, manifest["avatars"], shared)
 
     if "audio" in manifest:
-        shot.audio = load_audio(folder, manifest["audio"])
+        shot.audio = load_audio(folder, manifest["audio"], shared)
 
     return shot
+
+
+@dataclass
+class RecordingShot:
+    """One shot a recording lists, as recording.json describes it."""
+
+    folder: Path
+    shot_index: int
+    scene: str = ""
+    frame_count: int = 0
+    frame_rate: float = 0.0
+    duration_us: int = 0
+
+    @property
+    def name(self) -> str:
+        return self.folder.name
+
+
+@dataclass
+class Recording:
+    folder: Path
+    producer: str
+    created_utc: str
+    recording_id: str
+    # In shot_index order. Only the shots whose folders the recording holds.
+    shots: list = field(default_factory=list)
+    # What the user should know about the listing, such as a shot whose folder is missing
+    warnings: list = field(default_factory=list)
+
+
+def resolve_recording_folder(path) -> Path:
+    """Accepts the folder or its recording.json."""
+    path = Path(path)
+    if path.is_file() and path.name == RECORDING_MANIFEST_NAME:
+        return path.parent
+    return path
+
+
+def load_recording(path) -> Recording:
+    """The shots recording.json lists, in shot_index order. It checks that each shot folder
+    holds a shot.json and reads nothing else of a shot: load each with load_shot.
+
+    A listed shot whose folder is missing is left out with a warning, since a shot may have
+    failed to record. A shot folder without a shot.json is an error.
+    """
+    folder = resolve_recording_folder(path)
+    if not folder.is_dir():
+        raise ShotError(f"'{folder}' is not a folder.")
+
+    file_name = RECORDING_MANIFEST_NAME
+    manifest = _read_json(folder / file_name)
+    _check_format(manifest, RECORDING_FORMAT, RECORDING_VERSION, file_name)
+
+    recording_id = manifest.get("recording_id", "")
+    if not isinstance(recording_id, str):
+        raise ShotError(f"{file_name} 'recording_id' is not a string.")
+    recording = Recording(
+        folder=folder,
+        producer=str(manifest.get("producer", "")),
+        created_utc=str(manifest.get("created_utc", "")),
+        recording_id=recording_id,
+    )
+
+    entries = _require(manifest, "shots", file_name)
+    if not isinstance(entries, list):
+        raise ShotError(f"{file_name} 'shots' is not a list.")
+
+    shots = []
+    for index, entry in enumerate(entries):
+        label = f"{file_name} shot {index}"
+        if not isinstance(entry, dict):
+            raise ShotError(f"{label} is malformed.")
+        relative = entry.get("folder", "")
+        if not isinstance(relative, str) or not relative:
+            raise ShotError(f"{label} has no valid 'folder'.")
+        shot_folder = (folder / relative).resolve()
+        # A shot folder sits directly in the recording folder
+        if shot_folder.parent != folder.resolve():
+            raise ShotError(f"{label} names '{relative}', which is not a folder of the recording's own.")
+        # The scene is the same object a shot's own manifest carries
+        scene_entry = entry.get("scene", {})
+        if not isinstance(scene_entry, dict):
+            raise ShotError(f"{label} 'scene' is malformed.")
+        scene = scene_entry.get("name", "")
+        if not isinstance(scene, str):
+            raise ShotError(f"{label} 'scene' has no valid 'name'.")
+        frame_rate = entry.get("frame_rate", 0.0)
+        if isinstance(frame_rate, bool) or not isinstance(frame_rate, (int, float)) or frame_rate < 0.0:
+            raise ShotError(f"{label} has no valid 'frame_rate'.")
+        shot = RecordingShot(
+            folder=shot_folder,
+            shot_index=_non_negative_int(entry, "shot_index", label),
+            scene=scene,
+            frame_count=_non_negative_int(entry, "frame_count", label) if "frame_count" in entry else 0,
+            frame_rate=float(frame_rate),
+            duration_us=_non_negative_int(entry, "duration_us", label) if "duration_us" in entry else 0,
+        )
+        if not shot_folder.is_dir():
+            recording.warnings.append(f"The shot '{relative}' is skipped: its folder is missing from the recording.")
+            continue
+        if not (shot_folder / MANIFEST_NAME).is_file():
+            raise ShotError(f"The shot folder '{relative}' holds no {MANIFEST_NAME}.")
+        shots.append(shot)
+
+    names = [shot.name for shot in shots]
+    for name in names:
+        if names.count(name) > 1:
+            raise ShotError(f"{file_name} lists the shot folder '{name}' more than once.")
+    recording.shots = sorted(shots, key=lambda shot: shot.shot_index)
+    return recording
 
 
 def nominal_frame_rate(shot: Shot) -> float:

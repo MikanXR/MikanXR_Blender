@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 import bpy
 from mathutils import Matrix, Vector
@@ -35,6 +36,7 @@ class ImportReport:
     """What the import made and what the user should know about it."""
 
     def __init__(self):
+        self.scene = None
         self.camera = None
         self.mesh_roots = []
         self.avatars = []
@@ -47,6 +49,21 @@ class ImportReport:
 
     def info(self, message: str):
         self.infos.append(message)
+
+
+# The ".001" Blender appends to a name already taken
+_DUPLICATE_SUFFIX = re.compile(r"\.\d{3,}$")
+
+
+def _name(base: str, label: str) -> str:
+    """A datablock name, tied to its shot when the import builds several."""
+    return f"{base} ({label})" if label else base
+
+
+def _relabel(datablock, label: str):
+    """Ties a name an importer or a file gave to the shot's, in place of Blender's numbering."""
+    if label:
+        datablock.name = _name(_DUPLICATE_SUFFIX.sub("", datablock.name), label)
 
 
 def _ensure_collection(scene, name):
@@ -96,14 +113,15 @@ def _configure_scene(scene, shot: Shot, plate_rate: float):
     scene.render.film_transparent = True
 
 
-def _build_camera(scene, collection, shot: Shot, plate_rate: float, report: ImportReport):
-    camera_data = bpy.data.cameras.new(CAMERA_NAME)
+def _build_camera(scene, collection, shot: Shot, plate_rate: float, report: ImportReport, label: str):
+    camera_name = _name(CAMERA_NAME, label)
+    camera_data = bpy.data.cameras.new(camera_name)
     camera_data.sensor_fit = "HORIZONTAL"
     camera_data.sensor_width = convert.SENSOR_WIDTH_MM
     camera_data.clip_start = 0.05
     camera_data.clip_end = 1000.0
 
-    camera = bpy.data.objects.new(CAMERA_NAME, camera_data)
+    camera = bpy.data.objects.new(camera_name, camera_data)
     camera.rotation_mode = "QUATERNION"
     collection.objects.link(camera)
     scene.camera = camera
@@ -127,7 +145,7 @@ def _build_camera(scene, collection, shot: Shot, plate_rate: float, report: Impo
         shifts_x.append(shift_x)
         shifts_y.append(shift_y)
 
-    object_action = bpy.data.actions.new(f"{CAMERA_NAME} Track")
+    object_action = bpy.data.actions.new(_name(f"{CAMERA_NAME} Track", label))
     camera.animation_data_create().action = object_action
     for axis in range(3):
         _set_fcurve(object_action, camera, "location", axis, key_frames, [m[axis][3] for m in matrices])
@@ -136,7 +154,7 @@ def _build_camera(scene, collection, shot: Shot, plate_rate: float, report: Impo
             object_action, camera, "rotation_quaternion", component, key_frames, [q[component] for q in quaternions]
         )
 
-    data_action = bpy.data.actions.new(f"{CAMERA_NAME} Lens")
+    data_action = bpy.data.actions.new(_name(f"{CAMERA_NAME} Lens", label))
     camera_data.animation_data_create().action = data_action
     _set_fcurve(data_action, camera_data, "lens", 0, key_frames, lenses)
     _set_fcurve(data_action, camera_data, "shift_x", 0, key_frames, shifts_x)
@@ -146,12 +164,13 @@ def _build_camera(scene, collection, shot: Shot, plate_rate: float, report: Impo
     return camera
 
 
-def _load_plate(shot: Shot, report: ImportReport):
+def _load_plate(shot: Shot, report: ImportReport, label: str):
     try:
         clip = bpy.data.movieclips.load(str(shot.plate_path))
     except RuntimeError as error:
         report.warn(f"The plate '{shot.plate_path.name}' could not be loaded: {error}")
         return None
+    _relabel(clip, label)
     clip.frame_start = 1
     clip.frame_offset = 0
     return clip
@@ -194,7 +213,7 @@ def _catcher_material():
     return material
 
 
-def _import_meshes(context, collection, shot: Shot, report: ImportReport):
+def _import_meshes(context, collection, shot: Shot, report: ImportReport, label: str):
     material = None
     for mesh in shot.meshes:
         before = set(bpy.data.objects)
@@ -208,7 +227,7 @@ def _import_meshes(context, collection, shot: Shot, report: ImportReport):
             report.warn(f"The mesh '{mesh.name}' holds nothing to import.")
             continue
 
-        root = bpy.data.objects.new(mesh.name, None)
+        root = bpy.data.objects.new(_name(mesh.name, label), None)
         root.empty_display_size = 0.1
         collection.objects.link(root)
         root.matrix_world = Matrix(convert.mesh_matrix_to_blender(mesh.local_to_world))
@@ -217,6 +236,7 @@ def _import_meshes(context, collection, shot: Shot, report: ImportReport):
             material = _catcher_material()
 
         for obj in imported:
+            _relabel(obj, label)
             for owner in list(obj.users_collection):
                 owner.objects.unlink(obj)
             collection.objects.link(obj)
@@ -308,7 +328,9 @@ def _bones_parent_first(armature_data):
     return order
 
 
-def key_avatar(armature, meshes, shot: Shot, avatar: ShotAvatar, plate_rate: float, report: ImportReport):
+def key_avatar(
+    armature, meshes, shot: Shot, avatar: ShotAvatar, plate_rate: float, report: ImportReport, label: str = ""
+):
     """Keys an armature that holds the avatar's model as the VRM add-on imports it.
 
     The armature's world matrix as it stands is taken as the one the import left. Its object
@@ -328,7 +350,7 @@ def key_avatar(armature, meshes, shot: Shot, avatar: ShotAvatar, plate_rate: flo
     armature.rotation_mode = "QUATERNION"
     parts = [convert.decompose(convert.avatar_object_matrix(record.root_to_world, armature_to_model)) for _, record in held]
     quaternions = convert.continuous_quaternions([rotation for _, rotation, _ in parts])
-    action = bpy.data.actions.new(f"{avatar.name} Track")
+    action = bpy.data.actions.new(_name(f"{avatar.name} Track", label))
     armature.animation_data_create().action = action
     for axis in range(3):
         _set_fcurve(action, armature, "location", axis, key_frames, [location[axis] for location, _, _ in parts])
@@ -394,7 +416,7 @@ def key_avatar(armature, meshes, shot: Shot, avatar: ShotAvatar, plate_rate: flo
         weights = [record.morph_weights[morph] for _, record in held]
         for key in owners:
             if key.animation_data is None or key.animation_data.action is None:
-                key.animation_data_create().action = bpy.data.actions.new(f"{avatar.name} Morphs")
+                key.animation_data_create().action = bpy.data.actions.new(_name(f"{avatar.name} Morphs", label))
             path = f'key_blocks["{bpy.utils.escape_identifier(name)}"].value'
             _set_fcurve(key.animation_data.action, key, path, 0, key_frames, weights)
     if unmatched:
@@ -403,7 +425,7 @@ def key_avatar(armature, meshes, shot: Shot, avatar: ShotAvatar, plate_rate: flo
         )
 
 
-def _import_avatars(context, collection, shot: Shot, plate_rate: float, report: ImportReport):
+def _import_avatars(context, collection, shot: Shot, plate_rate: float, report: ImportReport, label: str):
     for avatar in shot.avatars:
         if avatar.model_path is None:
             report.warn(f"The avatar '{avatar.name}' is skipped: the shot holds no model file for it.")
@@ -421,12 +443,13 @@ def _import_avatars(context, collection, shot: Shot, plate_rate: float, report: 
         armatures = [obj for obj in imported if obj.type == "ARMATURE"]
         armature = max(armatures, key=lambda obj: len(obj.data.bones))
         for obj in imported:
+            _relabel(obj, label)
             for owner in list(obj.users_collection):
                 owner.objects.unlink(obj)
             collection.objects.link(obj)
         _disable_vrm_extras(armature, imported)
         context.view_layer.update()
-        key_avatar(armature, [obj for obj in imported if obj.type == "MESH"], shot, avatar, plate_rate, report)
+        key_avatar(armature, [obj for obj in imported if obj.type == "MESH"], shot, avatar, plate_rate, report, label)
         report.avatars.append(armature)
 
 
@@ -445,7 +468,7 @@ def _report_stem_drift(shot: Shot, stem, report: ImportReport):
     )
 
 
-def add_sound_strips(scene, shot: Shot, plate_rate: float, report: ImportReport):
+def add_sound_strips(scene, shot: Shot, plate_rate: float, report: ImportReport, label: str = ""):
     """One sound strip per audio stem in the scene's sequencer, each on a channel of its own.
 
     A stem's frame 0 is plate time 0, so every strip starts on the scene frame that shows the
@@ -481,15 +504,17 @@ def add_sound_strips(scene, shot: Shot, plate_rate: float, report: ImportReport)
             )
             continue
 
+        if strip.sound.users == 1:
+            _relabel(strip.sound, label)
         report.sound_strips.append(strip)
         _report_stem_drift(shot, stem, report)
 
 
-def _build_world(scene, shot: Shot):
+def _build_world(scene, shot: Shot, label: str):
     if shot.environment is None:
         return None
 
-    world = bpy.data.worlds.new(WORLD_NAME)
+    world = bpy.data.worlds.new(_name(WORLD_NAME, label))
     world.use_nodes = True
     nodes = world.node_tree.nodes
     links = world.node_tree.links
@@ -504,6 +529,7 @@ def _build_world(scene, shot: Shot):
     texture = nodes.new("ShaderNodeTexEnvironment")
     texture.location = (-400, 0)
     texture.image = bpy.data.images.load(str(shot.environment.path))
+    _relabel(texture.image, label)
     texture.interpolation = "Linear"
     background = nodes.new("ShaderNodeBackground")
     background.location = (-100, 0)
@@ -519,7 +545,7 @@ def _build_world(scene, shot: Shot):
     return world
 
 
-def _build_key_light(collection, shot: Shot):
+def _build_key_light(collection, shot: Shot, label: str):
     lighting = shot.lighting
     if lighting is None or lighting.directionality < MIN_KEY_LIGHT_DIRECTIONALITY:
         return None
@@ -527,10 +553,11 @@ def _build_key_light(collection, shot: Shot):
     if to_light.length < 1.0e-6:
         return None
 
-    light_data = bpy.data.lights.new(KEY_LIGHT_NAME, "SUN")
+    light_name = _name(KEY_LIGHT_NAME, label)
+    light_data = bpy.data.lights.new(light_name, "SUN")
     light_data.energy = 1.0
     light_data.angle = math.radians(5.0)
-    light = bpy.data.objects.new(KEY_LIGHT_NAME, light_data)
+    light = bpy.data.objects.new(light_name, light_data)
     collection.objects.link(light)
     # A sun shines down its own -Z, so its +Z points at where the light comes from
     light.rotation_mode = "QUATERNION"
@@ -542,29 +569,65 @@ def _build_key_light(collection, shot: Shot):
     return light
 
 
-def build_scene(context, shot: Shot, with_compositor: bool = True) -> ImportReport:
+def build_scene(context, shot: Shot, with_compositor: bool = True, scene=None, label: str = "") -> ImportReport:
+    """Builds the shot into a scene, the context's own when scene is None.
+
+    label is appended to the names the import gives its datablocks, so the scenes of one
+    recording keep names of their own. The importers the build calls link into the context's
+    scene and view layer, so the build runs with the target scene in the context.
+    """
+    if scene is None or scene == context.scene:
+        return _build(context, context.scene, shot, with_compositor, label)
+    window = context.window
+    shown = window.scene if window is not None else None
+    try:
+        with context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+            return _build(bpy.context, scene, shot, with_compositor, label)
+    finally:
+        # The VRM add-on's import turns the window to the scene it imports into
+        if window is not None and window.scene != shown:
+            window.scene = shown
+
+
+def _build(context, scene, shot: Shot, with_compositor: bool, label: str) -> ImportReport:
     report = ImportReport()
-    scene = context.scene
-    collection = _ensure_collection(scene, COLLECTION_NAME)
+    report.scene = scene
+    collection = _ensure_collection(scene, _name(COLLECTION_NAME, label))
 
     # The plate comes first: which scene frame shows which plate frame depends on the rate
     # Blender reads from it, and the camera is keyed to match
-    clip = _load_plate(shot, report)
+    clip = _load_plate(shot, report, label)
     plate_rate = _plate_rate(shot, clip)
     _configure_scene(scene, shot, plate_rate)
-    camera = _build_camera(scene, collection, shot, plate_rate, report)
+    camera = _build_camera(scene, collection, shot, plate_rate, report, label)
     if clip is not None:
         _show_plate(camera, shot, clip, plate_rate, report)
-    _import_meshes(context, collection, shot, report)
-    _import_avatars(context, collection, shot, plate_rate, report)
-    add_sound_strips(scene, shot, plate_rate, report)
-    if _build_world(scene, shot) is None:
+    _import_meshes(context, collection, shot, report, label)
+    _import_avatars(context, collection, shot, plate_rate, report, label)
+    add_sound_strips(scene, shot, plate_rate, report, label)
+    if _build_world(scene, shot, label) is None:
         report.warn("The shot carries no lighting, so the world is unchanged. Light the scene by hand.")
-    _build_key_light(collection, shot)
+    _build_key_light(collection, shot, label)
     if with_compositor and clip is not None:
-        compositor.build_plate_composite(scene, clip)
+        compositor.build_plate_composite(scene, clip, _name(compositor.NODE_GROUP_NAME, label))
 
     if not shot.meshes:
         report.warn("The shot carries no meshes, so nothing catches shadows or hides the character.")
 
     return report
+
+
+def build_recording(context, shots: list, with_compositor: bool = True) -> list:
+    """One new scene per shot, named after its folder, each built as a single shot import
+    builds its scene. Returns the report of each, in the order of shots.
+
+    The window, when there is one, shows the first shot's scene afterwards.
+    """
+    reports = []
+    for shot in shots:
+        label = shot.folder.name
+        scene = bpy.data.scenes.new(label)
+        reports.append(build_scene(context, shot, with_compositor, scene=scene, label=label))
+    if reports and context.window is not None:
+        context.window.scene = reports[0].scene
+    return reports

@@ -7,7 +7,7 @@ import bpy
 NODE_GROUP_NAME = "Mikan Plate Composite"
 
 
-def build_plate_composite(scene, clip):
+def build_plate_composite(scene, clip, name: str = NODE_GROUP_NAME):
     """The plate, darkened by the shadow catcher pass, under the render.
 
     With the Shadow Catcher pass on, the render's own alpha carries no shadow: the shadow
@@ -18,7 +18,7 @@ def build_plate_composite(scene, clip):
     """
     scene.view_layers[0].cycles.use_pass_shadow_catcher = True
 
-    group = bpy.data.node_groups.new(NODE_GROUP_NAME, "CompositorNodeTree")
+    group = bpy.data.node_groups.new(name, "CompositorNodeTree")
     group.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
     nodes = group.nodes
     links = group.links

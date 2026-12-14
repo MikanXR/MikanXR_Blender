@@ -1,4 +1,4 @@
-"""Writes a small shot folder with known contents, for the tests.
+"""Writes a small shot folder, and a recording of two shots, with known contents, for the tests.
 
 Pure Python. The plate is not a real movie: the import warns and carries on without one.
 The audio stems are real WAV files.
@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import shutil
 import struct
 import wave
 from pathlib import Path
@@ -61,9 +62,9 @@ def mesh_local_to_world():
     ]
 
 
-def camera_frames():
+def camera_frames(frame_count=FRAME_COUNT):
     frames = []
-    for index in range(FRAME_COUNT):
+    for index in range(frame_count):
         angle = math.radians(-20.0 + 10.0 * index)
         eye = (2.0 * math.sin(angle) + 0.2, 1.6 + 0.05 * index, 2.0 * math.cos(angle) - 0.4)
         frames.append(
@@ -300,14 +301,14 @@ def _write_audio(folder: Path) -> dict:
     return {"stems": stems}
 
 
-def write_synthetic_shot(folder, with_lighting=True, with_avatars=True, with_audio=True) -> Path:
+def write_synthetic_shot(folder, with_lighting=True, with_avatars=True, with_audio=True, frame_count=FRAME_COUNT) -> Path:
     folder = Path(folder)
     (folder / "meshes").mkdir(parents=True, exist_ok=True)
 
     (folder / "plate.mp4").write_bytes(b"not a movie")
     _write_glb(folder / "meshes" / "table.glb")
 
-    frames = camera_frames()
+    frames = camera_frames(frame_count)
     track = {
         "format": "mikan-pose-track",
         "version": 1,
@@ -339,7 +340,7 @@ def write_synthetic_shot(folder, with_lighting=True, with_avatars=True, with_aud
         "space": {"up": "+Y", "forward": "-Z", "handedness": "right", "units": "meters"},
         "image_width": IMAGE_WIDTH,
         "image_height": IMAGE_HEIGHT,
-        "frame_count": FRAME_COUNT,
+        "frame_count": frame_count,
         "frame_rate": 1.0e6 / FRAME_PERIOD_US,
         "duration_us": frames[-1]["time_us"],
         "plate": "plate.mp4",
@@ -385,4 +386,75 @@ def write_synthetic_shot(folder, with_lighting=True, with_avatars=True, with_aud
         manifest["audio"] = _write_audio(folder)
 
     (folder / "shot.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return folder
+
+
+RECORDING_ID = "fedcba9876543210fedcba9876543210"
+# (folder, scene name, scene id, frame count, with avatars and audio). The second shot is
+# shorter, so each scene's frame range is its own.
+RECORDING_SHOTS = [
+    ("shot_01_SCN_DeskGuest", "SCN_DeskGuest", 2206, FRAME_COUNT, True),
+    ("shot_02_SCN_Wide", "SCN_Wide", 2207, FRAME_COUNT - 1, False),
+]
+
+
+def _move_to_shared(recording: Path, source: Path, kind: str, extension: str) -> str:
+    """Moves a member into the recording's shared folder under its sha256, as a version 2
+    shot names it."""
+    data = source.read_bytes()
+    name = f"{hashlib.sha256(data).hexdigest()}{extension}"
+    target = recording / "shared" / kind / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        target.write_bytes(data)
+    source.unlink()
+    return f"../shared/{kind}/{name}"
+
+
+def write_synthetic_recording(folder) -> Path:
+    """A recording of two version 2 shots that share one mesh in shared/meshes. The first
+    has the avatar, whose model is in shared/avatars, and the audio stems."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    listed = []
+    for index, (name, scene, scene_id, frame_count, full) in enumerate(RECORDING_SHOTS):
+        shot_folder = write_synthetic_shot(
+            folder / name, with_avatars=full, with_audio=full, frame_count=frame_count
+        )
+        manifest_path = shot_folder / "shot.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest.update(version=2, recording=RECORDING_ID, shot_index=index, scene={"name": scene, "id": scene_id})
+        manifest["meshes"][0]["file"] = _move_to_shared(folder, shot_folder / "meshes" / "table.glb", "meshes", ".glb")
+        shutil.rmtree(shot_folder / "meshes")
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        if full:
+            table_path = shot_folder / "avatars.json"
+            table = json.loads(table_path.read_text(encoding="utf-8"))
+            for avatar in table["avatars"]:
+                avatar["model"] = _move_to_shared(folder, shot_folder / avatar["model"], "avatars", ".vrm")
+            shutil.rmtree(shot_folder / "avatars")
+            table_path.write_text(json.dumps(table), encoding="utf-8")
+
+        listed.append(
+            {
+                "folder": name,
+                "shot_index": index,
+                "scene": {"name": scene, "id": 10 + index},
+                "frame_count": frame_count,
+                "frame_rate": manifest["frame_rate"],
+                "duration_us": manifest["duration_us"],
+            }
+        )
+
+    recording = {
+        "format": "mikan-recording",
+        "version": 1,
+        "producer": "synthetic",
+        "created_utc": "2026-12-13T00:00:00Z",
+        "recording_id": RECORDING_ID,
+        # Listed out of order, so the loader's sort shows
+        "shots": list(reversed(listed)),
+    }
+    (folder / "recording.json").write_text(json.dumps(recording, indent=2), encoding="utf-8")
     return folder

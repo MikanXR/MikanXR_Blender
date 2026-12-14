@@ -1,13 +1,15 @@
 """Checks that need Blender. Run with:
 
-    blender --background --factory-startup --python tests/blender_checks.py [-- <shot folder>]
+    blender --background --factory-startup --python tests/blender_checks.py [-- <shot folder or recording.json>]
 
-With no folder the checks run on a synthetic shot, which also checks where the environment
-lands. With a folder they run on that shot's own camera and meshes. Exits non-zero on a
-failure.
+With no argument the checks run on a synthetic shot, which also checks where the environment
+lands, and on a synthetic recording of two shots. With a shot folder they run on that shot's
+own camera and meshes. With a recording.json, or a folder that holds one, they import every
+shot of the recording and check each scene. Exits non-zero on a failure.
 """
 
 import dataclasses
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -21,12 +23,14 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "tests"))
 
 import synthetic_shot  # noqa: E402
-from mikanxr_blender import build_scene, convert  # noqa: E402
+from mikanxr_blender import build_scene, convert, operators  # noqa: E402
 from mikanxr_blender.shot import (  # noqa: E402
+    RECORDING_MANIFEST_NAME,
     ShotAudio,
     avatar_records_by_frame,
     first_frame_showing,
     frame_numbers,
+    load_recording,
     load_shot,
 )
 
@@ -41,22 +45,30 @@ def check(condition, message):
         print(f"FAIL {message}")
 
 
-def mesh_world_points(report):
+def evaluated_at(scene, number):
+    """The scene's evaluated depsgraph on a frame. The scene need not be the context's."""
+    with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+        scene.frame_set(number)
+        return bpy.context.evaluated_depsgraph_get()
+
+
+def mesh_world_points(report, depsgraph=None):
     """World positions of the imported mesh vertices, in Blender's world, thinned."""
     points = []
     for root in report.mesh_roots:
         for obj in root.children_recursive:
             if obj.type != "MESH":
                 continue
+            matrix = (obj.evaluated_get(depsgraph) if depsgraph is not None else obj).matrix_world
             vertices = obj.data.vertices
             step = max(1, len(vertices) // 200)
             for index in range(0, len(vertices), step):
-                points.append(obj.matrix_world @ vertices[index].co)
+                points.append(matrix @ vertices[index].co)
     return points
 
 
 def check_reprojection(scene, shot, report):
-    points = mesh_world_points(report)
+    points = mesh_world_points(report, evaluated_at(scene, 1))
     check(points, "the shot's meshes gave no vertices to project")
     width = shot.image_width
     height = shot.image_height
@@ -69,8 +81,7 @@ def check_reprojection(scene, shot, report):
     compared = 0
     for index in sample_frames:
         frame = shot.frames[index]
-        scene.frame_set(numbers[index])
-        bpy.context.view_layer.update()
+        camera = report.camera.evaluated_get(evaluated_at(scene, numbers[index]))
         for blender_point in points:
             mikan_point = (blender_point.x, blender_point.z, -blender_point.y)
             expected = convert.project_to_pixel(
@@ -82,13 +93,13 @@ def check_reprojection(scene, shot, report):
             # image, where a rounding difference is magnified into pixels.
             if not (0.0 <= expected[0] <= width and 0.0 <= expected[1] <= height):
                 continue
-            view = world_to_camera_view(scene, report.camera, blender_point)
+            view = world_to_camera_view(scene, camera, blender_point)
             found = (view.x * width, (1.0 - view.y) * height)
             error = max(abs(found[0] - expected[0]), abs(found[1] - expected[1]))
             worst = max(worst, error)
             compared += 1
 
-    print(f"reprojection: {compared} points over {len(sample_frames)} frames, worst error {worst:.4f} px")
+    print(f"reprojection {scene.name}: {compared} points over {len(sample_frames)} frames, worst error {worst:.4f} px")
     check(compared > 0, "no point was in front of the camera")
     check(worst <= PIXEL_TOLERANCE, f"reprojection error {worst:.3f} px exceeds {PIXEL_TOLERANCE} px")
 
@@ -301,31 +312,127 @@ def check_environment_orientation(scene, work_dir):
         check(mean[channel] > 0.5 and max(others) < 0.2, f"the environment's {label} is not where Mikan's world puts it")
 
 
+def check_imported_shot(scene, shot, report):
+    """What every import is checked for: the camera, the frame range, the reprojection, the
+    avatars and the sound strips."""
+    check(report.scene is scene, f"the report of {shot.folder.name} names another scene")
+    check(scene.camera is report.camera, f"{scene.name}: the scene camera is not the imported one")
+    plate_rate = scene.render.fps / scene.render.fps_base
+    check(scene.frame_end == max(frame_numbers(shot, plate_rate)), f"{scene.name}: the frame range does not cover the track")
+    check_reprojection(scene, shot, report)
+    report_avatars(shot, report)
+    check_sound_strips(scene, shot, report)
+
+
+def print_report(report):
+    for warning in report.warnings:
+        print(f"warning: {warning}")
+    for info in report.infos:
+        print(f"info: {info}")
+
+
+def check_recording_names(shots, reports):
+    """Each shot has a scene named after its folder, and every object, world and action it
+    made carries the folder's name, so no two shots' datablocks end in Blender's numbering."""
+    for shot, report in zip(shots, reports):
+        label = shot.folder.name
+        scene = report.scene
+        check(scene.name == label, f"the scene of {label} is named '{scene.name}'")
+        check(bpy.data.scenes.get(label) is scene, f"no scene is named {label}")
+        check(report.camera.name == f"Mikan Camera ({label})", f"the camera of {label} is '{report.camera.name}'")
+        named = list(scene.objects)
+        if scene.world is not None:
+            named.append(scene.world)
+        for obj in scene.objects:
+            if obj.animation_data is not None and obj.animation_data.action is not None:
+                named.append(obj.animation_data.action)
+        for datablock in named:
+            check(
+                label in datablock.name and not re.search(r"\.\d{3}$", datablock.name),
+                f"{label}: '{datablock.name}' is not named for its shot",
+            )
+        print(f"recording scene {scene.name}: {len(scene.objects)} objects, frames {scene.frame_start} to {scene.frame_end}")
+
+
+def check_recording(path):
+    recording = load_recording(path)
+    for warning in recording.warnings:
+        print(f"warning: {warning}")
+    shots = [load_shot(entry.folder) for entry in recording.shots]
+    check(shots, "the recording holds no shot")
+    reports = build_scene.build_recording(bpy.context, shots)
+    for shot, report in zip(shots, reports):
+        print(f"shot {shot.folder.name}:")
+        print_report(report)
+        check_imported_shot(report.scene, shot, report)
+    check_recording_names(shots, reports)
+    if bpy.context.window is not None and reports:
+        check(bpy.context.window.scene is reports[0].scene, "the window does not show the first shot's scene")
+    return shots, reports
+
+
+def check_synthetic_recording(work_dir):
+    folder = synthetic_shot.write_synthetic_recording(Path(work_dir) / "recording")
+    manifest = folder / RECORDING_MANIFEST_NAME
+    names = [name for name, *_ in synthetic_shot.RECORDING_SHOTS]
+
+    # The operator, with one shot chosen, makes that shot's scene alone
+    window = bpy.context.window
+    original_scene = window.scene if window is not None else None
+    operators.register()
+    try:
+        before = set(bpy.data.scenes)
+        result = bpy.ops.import_scene.mikan_recording(filepath=str(manifest), all_shots=False, shots={names[1]})
+        made = [scene for scene in bpy.data.scenes if scene not in before]
+        check(result == {"FINISHED"}, f"the recording operator returned {result}")
+        check([scene.name for scene in made] == [names[1]], f"the operator made the scenes {[s.name for s in made]}")
+        if window is not None and made:
+            check(window.scene is made[0], "the operator left the window on another scene")
+            window.scene = original_scene
+        for scene in made:
+            bpy.data.scenes.remove(scene)
+        # What the removed scene held stays in the file until purged, and would take the names
+        # the full import below is checked for
+        bpy.data.orphans_purge(do_recursive=True)
+    finally:
+        operators.unregister()
+
+    shots, reports = check_recording(manifest)
+    check([shot.folder.name for shot in shots] == names, "the recording's shots are not in shot order")
+    meshes = [shot.meshes[0].path for shot in shots]
+    check(meshes[0] == meshes[1] and "shared" in meshes[0].parts, "the shots do not share the mesh in shared/meshes")
+    for report in reports:
+        check_synthetic_mesh_placement(report)
+    check(
+        reports[0].scene.frame_end != reports[1].scene.frame_end,
+        "the two shots' scenes have the same frame range, so the check cannot tell them apart",
+    )
+
+
+def is_recording(path: Path) -> bool:
+    return path.name == RECORDING_MANIFEST_NAME or (path.is_dir() and (path / RECORDING_MANIFEST_NAME).is_file())
+
+
 def main():
     arguments = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     scene = bpy.context.scene
 
     with tempfile.TemporaryDirectory(prefix="mikan_shot_checks_") as work_dir:
         synthetic = not arguments
-        folder = synthetic_shot.write_synthetic_shot(Path(work_dir) / "shot") if synthetic else Path(arguments[0])
-        shot = load_shot(folder)
-        report = build_scene.build_scene(bpy.context, shot)
-        for warning in report.warnings:
-            print(f"warning: {warning}")
-        for info in report.infos:
-            print(f"info: {info}")
-
-        check(scene.camera is report.camera, "the scene camera is not the imported one")
-        plate_rate = scene.render.fps / scene.render.fps_base
-        check(scene.frame_end == max(frame_numbers(shot, plate_rate)), "the frame range does not cover the track")
-        check_reprojection(scene, shot, report)
-        report_avatars(shot, report)
-        check_sound_strips(scene, shot, report)
-        if synthetic:
-            check_unusable_stems_are_skipped(scene, shot, work_dir)
-            check_synthetic_mesh_placement(report)
-            check_avatar_keying(scene, shot)
-            check_environment_orientation(scene, work_dir)
+        if not synthetic and is_recording(Path(arguments[0])):
+            check_recording(Path(arguments[0]))
+        else:
+            folder = synthetic_shot.write_synthetic_shot(Path(work_dir) / "shot") if synthetic else Path(arguments[0])
+            shot = load_shot(folder)
+            report = build_scene.build_scene(bpy.context, shot)
+            print_report(report)
+            check_imported_shot(scene, shot, report)
+            if synthetic:
+                check_unusable_stems_are_skipped(scene, shot, work_dir)
+                check_synthetic_mesh_placement(report)
+                check_avatar_keying(scene, shot)
+                check_environment_orientation(scene, work_dir)
+                check_synthetic_recording(work_dir)
 
     if failures:
         print(f"{len(failures)} check(s) failed")

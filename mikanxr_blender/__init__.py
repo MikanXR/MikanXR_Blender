@@ -1,4 +1,4 @@
-"""MikanXR for Blender: imports a shot exported by the MikanXR editor."""
+"""MikanXR for Blender: imports a shot or a recording exported by the MikanXR editor."""
 
 
 def register():

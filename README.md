@@ -1,6 +1,6 @@
 # MikanXR for Blender
 
-A Blender add-on that builds a ready-to-render scene from a shot exported by the [MikanXR](https://github.com/MikanXR/MikanXR) editor. Record a moving camera take with MikanARStreamer, let MikanXR solve the camera, the room mesh and the lighting, then render a character into the take with Cycles.
+A Blender add-on that builds a ready-to-render scene from a shot exported by the [MikanXR](https://github.com/MikanXR/MikanXR) editor, or one scene per shot from a recording. Record a moving camera take with MikanARStreamer, let MikanXR solve the camera, the room mesh and the lighting, then render a character into the take with Cycles.
 
 ## What an import makes
 
@@ -17,7 +17,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 ## Requirements
 
 - Blender 5.0 or later
-- A shot folder exported from MikanXR with the scene function "Export Shot for Blender"
+- A shot folder exported from MikanXR with the scene function "Export Shot for Blender", or a recording folder written by MikanXR's take recorder
 - For avatars only: the VRM format add-on (VRM Add-on for Blender, from Get Extensions), enabled. Without it the import skips the avatars with a warning and builds the rest of the scene.
 
 ## Install
@@ -30,6 +30,32 @@ Zip the `mikanxr_blender` folder and install the zip from Edit > Preferences > G
 2. In Blender, choose File > Import > Mikan Shot and pick the folder's `shot.json`.
 3. Add your character and animate it. One Blender frame is one frame of the plate.
 4. Render the animation. The compositor output is the character over the plate. For your own compositing, save the render layers as multilayer EXR.
+
+## Recordings
+
+A recording is a folder that holds one shot folder per stretch of a take that played one scene, and a `shared` folder with the meshes and avatar models more than one shot uses:
+
+```
+<recording>/
+	recording.json
+	shared/meshes/<sha256>.glb
+	shared/avatars/<sha256>.vrm
+	shot_01_<scene>/
+		shot.json
+		plate.mp4, camera.json, ...
+	shot_02_<scene>/
+```
+
+Choose File > Import > Mikan Recording and pick the folder's `recording.json`. The import makes one Blender scene per shot, named after the shot's folder, and builds each as Mikan Shot builds its scene: its own camera, plate, world, sound strips and compositor. The names the import gives its cameras, collections, actions, worlds and lights end with the shot's folder name in parentheses, so the scenes keep names of their own. A mesh or a model that several shots share is imported once into each scene. After the import the window shows the first shot's scene.
+
+The import options:
+
+- Composite Over Plate: as for a single shot, for every scene
+- All Shots: on by default. Switch it off to list the recording's shots and tick the ones to import.
+
+A shot that `recording.json` lists and whose folder is missing is skipped with a warning, since a shot can fail to record. One shot folder in a recording also imports on its own through File > Import > Mikan Shot.
+
+A shot in a recording is `mikan-shot` version 2. It carries every key of version 1 with the same meaning, and adds the optional keys `recording` (the recording's id), `shot_index` and `scene` (the scene's `name` and `id`). Its mesh and avatar model paths may lead into the recording's `shared` folder (`../shared/...`). Any other path that leaves the shot folder is refused, and a version 1 shot may not leave its folder at all.
 
 ## Audio
 
@@ -70,11 +96,12 @@ The pure modules run under pytest:
 python -m pytest tests
 ```
 
-The checks that need Blender run headless. With no folder they use a synthetic shot. With a folder they check that shot's camera against its own meshes:
+The checks that need Blender run headless. With no argument they use a synthetic shot and a synthetic recording. With a shot folder they check that shot's camera against its own meshes. With a `recording.json` they import every shot of the recording and check each scene the same way, and that each scene is there under its shot's name:
 
 ```
 blender --background --factory-startup --python tests/blender_checks.py
 blender --background --factory-startup --python tests/blender_checks.py -- <shot folder>
+blender --background --factory-startup --python tests/blender_checks.py -- <recording folder>/recording.json
 ```
 
-A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length.
+A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length. The synthetic recording has two shots of different lengths that share one mesh in `shared/meshes`. The first has the avatar, with its model in `shared/avatars`, and the audio stems.
