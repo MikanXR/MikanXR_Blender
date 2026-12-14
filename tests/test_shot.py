@@ -826,3 +826,212 @@ def test_quad_corners_put_the_picture_top_at_plus_y_and_its_left_at_minus_x():
         assert z == 0.0 and abs(x) == pytest.approx(0.2) and abs(y) == pytest.approx(0.15)
         assert u == (1.0 if x > 0.0 else 0.0)
         assert v == (1.0 if y > 0.0 else 0.0)
+
+
+def _lights_shot(tmp_path, change=None):
+    """A synthetic shot with lights. change, when given, edits lights.json before the load."""
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_lights=True)
+    if change is not None:
+        path = folder / "lights.json"
+        table = json.loads(path.read_text(encoding="utf-8"))
+        change(table)
+        path.write_text(json.dumps(table), encoding="utf-8")
+    return shot_module.load_shot(folder)
+
+
+def test_loads_the_synthetic_lights(tmp_path):
+    shot = _lights_shot(tmp_path)
+    # The grid is skipped, and the spots keep their order
+    assert [light.name for light in shot.lights] == ["LIGHT_gen_0", "LIGHT_gen_1"]
+    first = shot.lights[0]
+    assert first.kind == "spot"
+    assert first.local_to_world == synthetic_shot.light_local_to_world(0)
+    assert (first.cone_angle_degrees, first.cone_range_meters) == (90.0, 0.3)
+    assert (first.max_wattage, first.lumens_per_watt) == (0.3, 83.0)
+    assert first.keys == [(0, 255, 180, 120), (2, 0, 0, 0), (3, 64, 128, 32)]
+    assert shot.lights[1].keys == [(0, 0, 0, 0)]
+
+
+def test_a_light_of_an_unknown_kind_is_skipped_with_a_warning(tmp_path):
+    shot = _lights_shot(tmp_path)
+    assert all(light.name != "LIGHT_grid_0" for light in shot.lights)
+    assert any("'LIGHT_grid_0' is skipped" in w and "'grid'" in w for w in shot.warnings)
+
+
+def test_lights_are_optional(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
+    assert shot.lights == [] and shot.warnings == []
+
+
+def test_a_lights_file_with_no_lights_loads(tmp_path):
+    assert _lights_shot(tmp_path, lambda t: t.update(lights=[])).lights == []
+
+
+def test_a_version_2_shot_of_a_recording_reads_its_lights(tmp_path):
+    folder = synthetic_shot.write_synthetic_recording(tmp_path / "recording", with_lights=True)
+    shot = shot_module.load_shot(_first_shot_folder(folder))
+    assert shot.version == 2 and len(shot.lights) == 2
+
+
+def test_refuses_lights_outside_the_folder_or_missing(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_lights=True)
+    _rewrite_manifest(folder, lambda m: m.update(lights="../lights.json"))
+    with pytest.raises(shot_module.ShotError, match="outside the shot folder"):
+        shot_module.load_shot(folder)
+    _rewrite_manifest(folder, lambda m: m.update(lights="absent.json"))
+    with pytest.raises(shot_module.ShotError, match="'absent.json' is missing"):
+        shot_module.load_shot(folder)
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda t: t.update(format="mikan-shot-lighting"), "not a mikan-shot-lights file"),
+        (lambda t: t.update(version=2), "reads up to version 1"),
+        (lambda t: t.pop("frame_count"), "no valid 'frame_count'"),
+        (lambda t: t.pop("lights"), "no 'lights'"),
+        (lambda t: t.update(lights={}), "'lights' is not a list"),
+        (lambda t: t["lights"].append(7), "light 3 is malformed"),
+        (lambda t: t["lights"][0].update(name=""), "light 0 has no valid 'name'"),
+        (lambda t: t["lights"][0].pop("transform"), "no 'transform'"),
+        (lambda t: t["lights"][0].update(transform=[0.0] * 9), "16 numbers"),
+        (lambda t: t["lights"][0].update(cone_angle_degrees=-1.0), "light 0 has no valid 'cone_angle_degrees'"),
+        (lambda t: t["lights"][0].pop("cone_angle_degrees"), "light 0 has no valid 'cone_angle_degrees'"),
+        (lambda t: t["lights"][0].update(cone_range_meters="far"), "light 0 has no valid 'cone_range_meters'"),
+        (lambda t: t["lights"][0].update(cone_range_meters=-0.5), "light 0 has no valid 'cone_range_meters'"),
+        (lambda t: t["lights"][0].update(max_wattage=-1.0), "light 0 has no valid 'max_wattage'"),
+        (lambda t: t["lights"][0].pop("lumens_per_watt"), "light 0 has no valid 'lumens_per_watt'"),
+        (lambda t: t["lights"][0].pop("keys"), "light 0 has no 'keys'"),
+        (lambda t: t["lights"][0].update(keys=[]), "light 0 has no 'keys'"),
+        (lambda t: t["lights"][0].update(keys=[[0, 255, 180]]), r"not a \[frame, red, green, blue\] key"),
+        (lambda t: t["lights"][0].update(keys=[[0, 256, 0, 0]]), r"not a \[frame, red, green, blue\] key"),
+        (lambda t: t["lights"][0].update(keys=[[0, 1.5, 0, 0]]), r"not a \[frame, red, green, blue\] key"),
+        (lambda t: t["lights"][0].update(keys=[[-1, 0, 0, 0]]), r"not a \[frame, red, green, blue\] key"),
+        (lambda t: t["lights"][0].update(keys=[[0, 1, 1, 1], [3, 0, 0, 0], [3, 9, 9, 9]]), "keys out of order"),
+        (lambda t: t["lights"][0].update(keys=[[1, 255, 255, 255]]), "first key on frame 1, not on frame 0"),
+    ],
+)
+def test_refuses_malformed_lights(tmp_path, change, message):
+    with pytest.raises(shot_module.ShotError, match=message):
+        _lights_shot(tmp_path, change)
+
+
+def test_a_zero_wattage_light_loads(tmp_path):
+    shot = _lights_shot(tmp_path, lambda t: t["lights"][0].update(max_wattage=0))
+    assert shot.lights[0].max_wattage == 0.0
+
+
+def test_a_light_with_no_cone_angle_or_range_loads(tmp_path):
+    shot = _lights_shot(tmp_path, lambda t: t["lights"][0].update(cone_angle_degrees=0, cone_range_meters=0.0))
+    assert (shot.lights[0].cone_angle_degrees, shot.lights[0].cone_range_meters) == (0.0, 0.0)
+    # Blender's narrowest cone stands in for no angle, and the power is that cone's
+    assert convert.spot_size_from_cone_angle(0.0) == pytest.approx(math.radians(1.0))
+    assert convert.light_color_and_watts(255, 255, 255, 0.3, 83.0, 0.0) == convert.light_color_and_watts(
+        255, 255, 255, 0.3, 83.0, 1.0
+    )
+
+
+def test_light_colour_is_the_bytes_over_the_largest_and_power_follows_the_lumens():
+    # A cone of 180 degrees is half the sphere, so the point light it is cut from has twice the lumens
+    color, watts = convert.light_color_and_watts(255, 180, 120, 0.3, 83.0, 180.0)
+    assert color == pytest.approx((1.0, 180 / 255, 120 / 255))
+    # 0.3 W at 83 lm/W is 24.9 lm at full output
+    assert watts == pytest.approx(24.9 / 683.0 * 2.0)
+
+    color, watts = convert.light_color_and_watts(64, 128, 32, 0.3, 83.0, 180.0)
+    assert color == pytest.approx((0.5, 1.0, 0.25))
+    assert watts == pytest.approx(24.9 * (128 / 255) / 683.0 * 2.0)
+
+
+def test_light_power_puts_the_lumens_inside_the_cone():
+    # The cone's share of the sphere times the point light's lumens is the fixture's lumens
+    for cone_angle in (10.0, 90.0, 120.0):
+        _, watts = convert.light_color_and_watts(255, 255, 255, 0.3, 83.0, cone_angle)
+        share = (1.0 - math.cos(math.radians(cone_angle) / 2.0)) / 2.0
+        assert watts * 683.0 * share == pytest.approx(24.9)
+    # The example light: 24.9 lm in a cone of 90 degrees
+    _, watts = convert.light_color_and_watts(255, 180, 120, 0.3, 83.0, 90.0)
+    assert watts == pytest.approx(0.24894, abs=1.0e-5)
+
+
+def test_light_power_takes_the_cone_angle_blender_takes():
+    _, wide = convert.light_color_and_watts(255, 255, 255, 1.0, 683.0, 270.0)
+    assert wide == pytest.approx(2.0)
+    _, narrow = convert.light_color_and_watts(255, 255, 255, 1.0, 683.0, 0.1)
+    assert narrow == pytest.approx(2.0 / (1.0 - math.cos(math.radians(0.5))))
+
+
+def test_a_dimmer_key_of_the_same_hue_keeps_its_colour_and_loses_power():
+    bright_color, bright_watts = convert.light_color_and_watts(200, 100, 50, 5.0, 90.0, 40.0)
+    dim_color, dim_watts = convert.light_color_and_watts(100, 50, 25, 5.0, 90.0, 40.0)
+    assert dim_color == pytest.approx(bright_color)
+    assert dim_watts == pytest.approx(bright_watts * 0.5)
+
+
+def test_a_black_key_is_black_with_no_power():
+    assert convert.light_color_and_watts(0, 0, 0, 0.3, 83.0, 90.0) == ((0.0, 0.0, 0.0), 0.0)
+
+
+def test_light_power_scales_with_the_tuning_constant(monkeypatch):
+    _, watts = convert.light_color_and_watts(255, 255, 255, 1.0, 683.0, 180.0)
+    assert watts == pytest.approx(2.0)
+    monkeypatch.setattr(convert, "LIGHT_STRENGTH_SCALE", 2.5)
+    _, scaled = convert.light_color_and_watts(255, 255, 255, 1.0, 683.0, 180.0)
+    assert scaled == pytest.approx(5.0)
+
+
+def test_light_keys_go_to_the_frames_the_camera_is_keyed_on(tmp_path):
+    shot = _lights_shot(tmp_path)
+    rate = 1.0e6 / synthetic_shot.FRAME_PERIOD_US
+    light = shot.lights[0]
+    # An even take: plate frame N is on frame N + 1
+    assert shot_module.light_keys_by_frame(shot, light, rate) == ([(1, 255, 180, 120), (3, 0, 0, 0), (4, 64, 128, 32)], 0)
+
+    # The plate holds its second frame for two frames more, so every later plate frame, the
+    # camera's records and the light's keys with them, shows two frames later
+    for frame in shot.frames[2:]:
+        frame.time_us += 2 * synthetic_shot.FRAME_PERIOD_US
+    numbers = shot_module.frame_numbers(shot, rate)
+    assert numbers == [1, 2, 5, 6, 7]
+    keys, past_the_end = shot_module.light_keys_by_frame(shot, light, rate)
+    assert keys == [(numbers[0], 255, 180, 120), (numbers[2], 0, 0, 0), (numbers[3], 64, 128, 32)]
+    assert past_the_end == 0
+
+
+def test_light_keys_past_the_last_frame_go_to_it_and_are_counted(tmp_path):
+    shot = _lights_shot(tmp_path)
+    rate = 1.0e6 / synthetic_shot.FRAME_PERIOD_US
+    light = shot.lights[0]
+    last = shot_module.frame_numbers(shot, rate)[-1]
+    light.keys = [(0, 1, 2, 3), (4, 9, 9, 9), (7, 10, 20, 30), (12, 40, 50, 60)]
+    # The key on the last frame gives way to the later ones put there, and the latest stays
+    assert shot_module.light_keys_by_frame(shot, light, rate) == ([(1, 1, 2, 3), (last, 40, 50, 60)], 2)
+
+
+def test_light_matrix_sends_local_minus_z_along_the_converted_direction():
+    transform = synthetic_shot.light_local_to_world(0)
+    matrix = convert.light_matrix_to_blender(transform)
+    origin = _transform_point(matrix, (0.0, 0.0, 0.0))
+    ahead = _transform_point(matrix, (0.0, 0.0, -1.0))
+    _assert_points_close(origin, convert.point_to_blender(_transform_point(transform, (0.0, 0.0, 0.0))))
+    mikan_direction = tuple(-transform[row][2] for row in range(3))
+    _assert_points_close(
+        tuple(a - o for a, o in zip(ahead, origin)), convert.direction_to_blender(mikan_direction)
+    )
+
+
+def test_spot_size_is_the_full_cone_angle_within_what_blender_takes():
+    assert convert.spot_size_from_cone_angle(90.0) == pytest.approx(math.pi / 2.0)
+    assert convert.spot_size_from_cone_angle(0.2) == pytest.approx(math.radians(1.0))
+    assert convert.spot_size_from_cone_angle(270.0) == pytest.approx(math.pi)
+
+
+@pytest.mark.parametrize("cone_angle", [10.0, 90.0, 180.0])
+def test_spot_blend_ends_full_strength_on_the_inner_cone(cone_angle):
+    size = math.radians(cone_angle)
+    blend = convert.spot_blend_for_inner_cone(size)
+    assert 0.0 < blend < 1.0
+    # Blender's fade reaches full strength where the cosine off the axis is this
+    cos_half = math.cos(size / 2.0)
+    full_from = cos_half + (1.0 - cos_half) * blend
+    assert math.degrees(math.acos(full_from)) == pytest.approx(cone_angle / 2.0 * convert.SPOT_INNER_CONE)

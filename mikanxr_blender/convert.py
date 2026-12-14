@@ -89,6 +89,82 @@ def quad_corners(width, height):
     ]
 
 
+# The lumens in one watt of radiant power at the eye's most sensitive wavelength. It turns a
+# fixture's lumens into the radiant watts Blender's light power is given in.
+LUMENS_PER_RADIANT_WATT = 683.0
+
+# Multiplies every imported light's power. It is the knob to turn to tune the lights against
+# the live look, since the lumens to watts step is nominal and the environment may already
+# hold some of the same light.
+LIGHT_STRENGTH_SCALE = 1.0
+
+# A spot light is at full strength inside a cone whose angle is this share of the outer cone's
+SPOT_INNER_CONE = 0.8
+
+# The cone angles a Blender spot light takes, in degrees
+SPOT_MIN_ANGLE_DEGREES = 1.0
+SPOT_MAX_ANGLE_DEGREES = 180.0
+
+
+def light_matrix_to_blender(local_to_world):
+    """A Mikan light transform as a Blender light object's world matrix.
+
+    A Mikan spot and a Blender spot both shine down their own -Z, so only the world changes,
+    as for the camera and for a shape.
+    """
+    return shape_matrix_to_blender(local_to_world)
+
+
+def spot_size_from_cone_angle(cone_angle_degrees):
+    """Blender's spot_size, the cone's full angle in radians, kept inside what a spot takes."""
+    return math.radians(min(max(cone_angle_degrees, SPOT_MIN_ANGLE_DEGREES), SPOT_MAX_ANGLE_DEGREES))
+
+
+def light_color_and_watts(red, green, blue, max_wattage, lumens_per_watt, cone_angle_degrees):
+    """A key's DMX bytes, with the emitter's spec and its cone, as a Blender spot light's
+    (colour, power in watts).
+
+    The colour is the bytes over the largest of them, so its largest channel is 1, and the
+    largest byte alone sets the power:
+
+        lumens = max_wattage * lumens_per_watt * max(red, green, blue) / 255
+        half   = spot_size_from_cone_angle(cone_angle_degrees) / 2
+        watts  = lumens / LUMENS_PER_RADIANT_WATT * 2 / (1 - cos(half)) * LIGHT_STRENGTH_SCALE
+
+    Black is the colour (0, 0, 0) at no power.
+
+    Blender's light power is radiant watts, not the electrical watts of max_wattage, which
+    is why the lumens go through 683 lm/W.
+
+    A spot light's power in Blender is that of the point light the cone is cut from, and the
+    part outside the cone is lost. Measured in Cycles: a spot of 4 pi^2 W one meter above a
+    white diffuse plane renders a radiance of 1.0 on its axis at a cone of 60 degrees and of
+    120 degrees alike, an irradiance of P / (4 pi d^2). A real fixture puts all its lumens
+    inside its cone. A cone of half angle h holds (1 - cos(h)) / 2 of the sphere, so the
+    point light that sends the fixture's lumens through the cone has 2 / (1 - cos(h)) times
+    the fixture's power. The fade at the cone's edge is not counted.
+    """
+    peak = max(red, green, blue)
+    if peak <= 0:
+        return (0.0, 0.0, 0.0), 0.0
+    lumens = max_wattage * lumens_per_watt * peak / 255.0
+    half = spot_size_from_cone_angle(cone_angle_degrees) * 0.5
+    watts = lumens / LUMENS_PER_RADIANT_WATT * 2.0 / (1.0 - math.cos(half)) * LIGHT_STRENGTH_SCALE
+    return (red / peak, green / peak, blue / peak), watts
+
+
+def spot_blend_for_inner_cone(spot_size, inner_cone=SPOT_INNER_CONE):
+    """Blender's spot_blend that ends full strength on the cone whose angle is inner_cone of spot_size.
+
+    Blender fades a spot by the cosine of the angle off its axis: full strength from
+    cos(half) + (1 - cos(half)) * blend upward, smoothly down to nothing at cos(half), where
+    half is half of spot_size.
+    """
+    cos_outer = math.cos(spot_size * 0.5)
+    cos_inner = math.cos(spot_size * 0.5 * inner_cone)
+    return (cos_inner - cos_outer) / (1.0 - cos_outer)
+
+
 def lens_from_intrinsics(fx, image_width):
     """Focal length in millimetres for a camera whose sensor fit is horizontal."""
     return fx * SENSOR_WIDTH_MM / image_width

@@ -12,11 +12,13 @@ from . import compositor, convert
 from .shot import (
     Shot,
     ShotAvatar,
+    ShotLight,
     ShotShape,
     ShotTexture,
     avatar_records_by_frame,
     first_frame_showing,
     frame_numbers,
+    light_keys_by_frame,
     nominal_frame_rate,
     records_by_frame,
     stem_measured_rate,
@@ -47,11 +49,14 @@ class ImportReport:
 
     def __init__(self):
         self.scene = None
+        # The plate's rate every key of the import was put on its frame by
+        self.plate_rate = 0.0
         self.camera = None
         self.mesh_roots = []
         self.avatars = []
         self.sound_strips = []
         self.shapes = []
+        self.lights = []
         self.warnings = []
         self.infos = []
 
@@ -83,7 +88,7 @@ def _ensure_collection(scene, name):
     return collection
 
 
-def _set_fcurve(action, datablock, data_path, index, frames, values, group_name=""):
+def _set_fcurve(action, datablock, data_path, index, frames, values, group_name="", interpolation="LINEAR"):
     fcurve = action.fcurve_ensure_for_datablock(datablock, data_path, index=index, group_name=group_name)
     points = fcurve.keyframe_points
     points.clear()
@@ -92,9 +97,9 @@ def _set_fcurve(action, datablock, data_path, index, frames, values, group_name=
     flat[0::2] = frames
     flat[1::2] = values
     points.foreach_set("co", flat)
-    # Linear, since every frame is a measured key and nothing should ease between them
-    linear = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["LINEAR"].value
-    points.foreach_set("interpolation", [linear] * len(frames))
+    # Linear by default, since every frame is a measured key and nothing should ease between them
+    mode = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items[interpolation].value
+    points.foreach_set("interpolation", [mode] * len(frames))
     fcurve.update()
 
 
@@ -238,7 +243,9 @@ def _import_meshes(context, collection, shot: Shot, report: ImportReport, label:
             report.warn(f"The mesh '{mesh.name}' holds nothing to import.")
             continue
 
-        root = bpy.data.objects.new(_name(mesh.name, label), None)
+        # The file's own node is often named as the shot names the mesh, so the empty that
+        # places it takes a name of its own
+        root = bpy.data.objects.new(_name(f"{mesh.name} Root", label), None)
         root.empty_display_size = 0.1
         collection.objects.link(root)
         root.matrix_world = Matrix(convert.mesh_matrix_to_blender(mesh.local_to_world))
@@ -637,6 +644,61 @@ def add_shapes(collection, shot: Shot, plate_frame_count: int, report: ImportRep
         report.shapes.append(obj)
 
 
+def _spot_light(light: ShotLight, keys: list, name: str, label: str):
+    """A spot light's data: its cone, and its colour and power keyed on the frames they change.
+    keys are (scene frame, red, green, blue)."""
+    data = bpy.data.lights.new(name, "SPOT")
+    data.spot_size = convert.spot_size_from_cone_angle(light.cone_angle_degrees)
+    data.spot_blend = convert.spot_blend_for_inner_cone(data.spot_size)
+    data.shadow_soft_size = 0.0
+    data.use_shadow = True
+    # EEVEE stops the light at this distance. Cycles takes no notice of it. A light with no
+    # range has no distance to stop at.
+    data.use_custom_distance = light.cone_range_meters > 0.0
+    if data.use_custom_distance:
+        data.cutoff_distance = light.cone_range_meters
+
+    values = [
+        convert.light_color_and_watts(
+            red, green, blue, light.max_wattage, light.lumens_per_watt, light.cone_angle_degrees
+        )
+        for _, red, green, blue in keys
+    ]
+    data.color, data.energy = values[0]
+
+    # A key holds until the next one, so nothing eases between two keys
+    key_frames = [float(frame) for frame, *_ in keys]
+    action = bpy.data.actions.new(_name(f"{light.name} Colour", label))
+    data.animation_data_create().action = action
+    for channel in range(3):
+        _set_fcurve(
+            action, data, "color", channel, key_frames, [color[channel] for color, _ in values], interpolation="CONSTANT"
+        )
+    _set_fcurve(action, data, "energy", 0, key_frames, [watts for _, watts in values], interpolation="CONSTANT")
+    return data
+
+
+def add_lights(collection, shot: Shot, plate_rate: float, report: ImportReport, label: str = ""):
+    """A spot light per light of the shot, where the light stood when the shot began.
+
+    Its colour and power are keyed, each key held until the next, on the scene frame the
+    camera is keyed on for the plate frame the key names. A light that is dark for the whole
+    shot is made all the same, with no power, so it is there to turn up.
+    """
+    for light in shot.lights:
+        name = _name(light.name, label)
+        keys, past_the_end = light_keys_by_frame(shot, light, plate_rate)
+        if past_the_end:
+            report.warn(
+                f"The light '{light.name}' has {past_the_end} key(s) on plate frames past the shot's "
+                f"{shot.frame_count}, which are put on the last frame."
+            )
+        obj = bpy.data.objects.new(name, _spot_light(light, keys, name, label))
+        collection.objects.link(obj)
+        obj.matrix_world = Matrix(convert.light_matrix_to_blender(light.local_to_world))
+        report.lights.append(obj)
+
+
 def _build_world(scene, shot: Shot, label: str):
     if shot.environment is None:
         return None
@@ -725,7 +787,11 @@ def _build(context, scene, shot: Shot, with_compositor: bool, label: str) -> Imp
     # The plate comes first: which scene frame shows which plate frame depends on the rate
     # Blender reads from it, and the camera is keyed to match
     clip = _load_plate(shot, report, label)
+    # One rate for the camera, the avatars, the lights and the sound, so the keys of one plate
+    # frame all land on one scene frame. The scene's own rate is this one rounded to what
+    # fps and fps_base hold, and near a frame's edge the two can name different frames.
     plate_rate = _plate_rate(shot, clip)
+    report.plate_rate = plate_rate
     _configure_scene(scene, shot, plate_rate)
     camera = _build_camera(scene, collection, shot, plate_rate, report, label)
     if clip is not None:
@@ -734,6 +800,7 @@ def _build(context, scene, shot: Shot, with_compositor: bool, label: str) -> Imp
     _import_avatars(context, collection, shot, plate_rate, report, label)
     add_sound_strips(scene, shot, plate_rate, report, label)
     add_shapes(collection, shot, clip.frame_duration if clip is not None else 0, report, label)
+    add_lights(collection, shot, plate_rate, report, label)
     if _build_world(scene, shot, label) is None:
         report.warn("The shot carries no lighting, so the world is unchanged. Light the scene by hand.")
     _build_key_light(collection, shot, label)

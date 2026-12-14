@@ -9,6 +9,7 @@ shot of the recording and check each scene. Exits non-zero on a failure.
 """
 
 import dataclasses
+import math
 import re
 import shutil
 import sys
@@ -31,12 +32,17 @@ from mikanxr_blender.shot import (  # noqa: E402
     avatar_records_by_frame,
     first_frame_showing,
     frame_numbers,
+    light_keys_by_frame,
     load_recording,
     load_shot,
 )
 
 PIXEL_TOLERANCE = 0.5
 AVATAR_TOLERANCE = 1.0e-4
+# Between two unit directions. Blender holds an object's matrix in 32 bit floats and rebuilds
+# it from a location, a rotation and a scale, so each component is a few float steps of
+# 1.2e-7 off, which this is ten times.
+AIM_TOLERANCE = 2.0e-6
 failures = []
 
 
@@ -74,8 +80,9 @@ def check_reprojection(scene, shot, report):
     width = shot.image_width
     height = shot.image_height
     count = shot.frame_count
-    # The rate the import keyed the camera at is the one it gave the scene
-    numbers = frame_numbers(shot, scene.render.fps / scene.render.fps_base)
+    # The rate the import keyed at. The scene's fps over fps_base is that rate rounded, and on
+    # a real plate the two put a few plate frames on different scene frames.
+    numbers = frame_numbers(shot, report.plate_rate)
     sample_frames = sorted({0, count // 4, count // 2, (3 * count) // 4, count - 1})
 
     worst = 0.0
@@ -214,7 +221,7 @@ def check_sound_strips(scene, shot, report):
     strips = [strip for strip in editor.strips if strip.type == "SOUND"] if editor is not None else []
     check(len(strips) == len(stems), f"expected {len(stems)} sound strips, found {len(strips)}")
     check(len(report.sound_strips) == len(stems), "the report does not count the sound strips")
-    plate_rate = scene.render.fps / scene.render.fps_base
+    plate_rate = report.plate_rate
     start_frame = first_frame_showing(0, plate_rate)
     channels = set()
     for stem in stems:
@@ -406,8 +413,7 @@ def check_shapes(scene, shot, report):
     textures = {texture.name: texture for texture in shot.textures}
     with_movies = {texture.name for texture in shot.textures if texture.path.is_file()}
     materials = {}
-    plate_rate = scene.render.fps / scene.render.fps_base
-    numbers = frame_numbers(shot, plate_rate)
+    numbers = frame_numbers(shot, report.plate_rate)
     sample_frames = sorted({0, shot.frame_count // 2, shot.frame_count - 1})
     worst_world = 0.0
     worst_pixel = 0.0
@@ -566,16 +572,205 @@ def check_texture_frame_count_warnings(scene, shot):
     bpy.data.collections.remove(collection)
 
 
+def light_at(scene, obj, number, subframe=0.0):
+    """The light's evaluated (colour, power) on a scene frame. The scene need not be the context's."""
+    with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+        scene.frame_set(number, subframe=subframe)
+        data = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+        return tuple(data.color), data.energy
+
+
+def light_values(light, rgb):
+    return convert.light_color_and_watts(*rgb, light.max_wattage, light.lumens_per_watt, light.cone_angle_degrees)
+
+
+def check_light_cone(obj, light):
+    """The spot's cone is the light's, within what a Blender spot takes, full inside 0.8 of it,
+    and EEVEE's distance is the light's range, or off for a light with no range."""
+    data = obj.data
+    cone_angle = min(max(light.cone_angle_degrees, convert.SPOT_MIN_ANGLE_DEGREES), convert.SPOT_MAX_ANGLE_DEGREES)
+    check(abs(math.degrees(data.spot_size) - cone_angle) < 1.0e-3, f"{obj.name}: the cone is {math.degrees(data.spot_size):.3f} degrees, not {cone_angle}")
+    cos_half = math.cos(data.spot_size / 2.0)
+    inner = math.degrees(math.acos(cos_half + (1.0 - cos_half) * data.spot_blend)) * 2.0
+    check(abs(inner - 0.8 * cone_angle) < 1.0e-2, f"{obj.name}: the inner cone is {inner:.3f} degrees, not 0.8 of {cone_angle}")
+    if light.cone_range_meters > 0.0:
+        check(data.use_custom_distance and abs(data.cutoff_distance - light.cone_range_meters) < 1.0e-6, f"{obj.name}: the custom distance is not the cone's range")
+    else:
+        check(not data.use_custom_distance, f"{obj.name} has no range and a custom distance")
+
+
+def check_lights(scene, shot, report):
+    """Each spot light stands at its transform's origin and shines along the transform's -Z,
+    with its cone, and shows on every scene frame the colour and power of the latest key
+    whose plate frame the camera is keyed on by then, held and never eased."""
+    check(len(report.lights) == len(shot.lights), f"{scene.name}: expected {len(shot.lights)} lights, found {len(report.lights)}")
+    for warning in shot.warnings:
+        check(warning in report.warnings, f"{scene.name}: the loader's warning '{warning}' was not reported")
+    worst_place = 0.0
+    worst_aim = 0.0
+    frames_checked = 0
+    # The frame the camera is keyed on for each plate frame, at the rate the import keyed at
+    numbers = frame_numbers(shot, report.plate_rate)
+
+    for light, obj in zip(shot.lights, report.lights):
+        check(obj.type == "LIGHT" and obj.data.type == "SPOT", f"{obj.name} is not a spot light")
+        check(scene.objects.get(obj.name) is obj, f"{scene.name}: {obj.name} is not in the scene")
+        check(any(c.name.startswith(build_scene.COLLECTION_NAME) for c in obj.users_collection), f"{obj.name} is not in the shot's collection")
+        check(obj.name.startswith(light.name), f"the light '{light.name}' is named '{obj.name}'")
+        check(not obj.hide_render, f"{obj.name} is hidden from the render")
+
+        # The place and the aim. A Blender spot shines down its own -Z.
+        transform = light.local_to_world
+        mikan_origin = tuple(transform[row][3] for row in range(3))
+        mikan_direction = Vector(tuple(-transform[row][2] for row in range(3))).normalized()
+        matrix = obj.evaluated_get(evaluated_at(scene, 1)).matrix_world
+        worst_place = max(worst_place, (matrix.translation - Vector(convert.point_to_blender(mikan_origin))).length)
+        # A direction, so its length is taken out, as the shot's is: a file's rotation column
+        # can be off unit length (by 1.0e-5 in one real take), and that is not an aim error
+        aim = -Vector((matrix[0][2], matrix[1][2], matrix[2][2])).normalized()
+        worst_aim = max(worst_aim, (aim - Vector(convert.direction_to_blender(tuple(mikan_direction)))).length)
+
+        # The cone
+        data = obj.data
+        check_light_cone(obj, light)
+        check(data.use_shadow, f"{obj.name} casts no shadow")
+
+        # The colour and the power, on every frame of the scene: under the latest key whose
+        # plate frame the camera has reached
+        expected = None
+        by_frame = {numbers[min(frame, len(numbers) - 1)]: (red, green, blue) for frame, red, green, blue in light.keys}
+        if min(by_frame) != scene.frame_start:
+            # With no key on the first frame there is nothing to hold the frames before it to
+            check(False, f"{obj.name}: the first key is not on the scene's first frame")
+            return
+        for number in range(scene.frame_start, scene.frame_end + 1):
+            if number in by_frame:
+                expected = light_values(light, by_frame[number])
+                if number > scene.frame_start:
+                    # Half a frame before a key the light still shows the key before it
+                    color, energy = light_at(scene, obj, number - 1, subframe=0.5)
+                    check(
+                        max(abs(a - b) for a, b in zip(color, held[0])) < 1.0e-5 and abs(energy - held[1]) < 1.0e-7,
+                        f"{obj.name}: the light eases into its key on frame {number}",
+                    )
+            held = expected
+            color, energy = light_at(scene, obj, number)
+            check(
+                max(abs(a - b) for a, b in zip(color, expected[0])) < 1.0e-5,
+                f"{obj.name} frame {number}: the colour is {tuple(round(c, 4) for c in color)}, not {tuple(round(c, 4) for c in expected[0])}",
+            )
+            check(abs(energy - expected[1]) < 1.0e-7, f"{obj.name} frame {number}: the power is {energy:.6f} W, not {expected[1]:.6f} W")
+            frames_checked += 1
+        first_color, first_watts = light_values(light, light.keys[0][1:])
+        dark = all(max(key[1:]) == 0 for key in light.keys)
+        if dark:
+            check(data.energy == 0.0, f"{obj.name} is dark for the whole shot and has power")
+        print(
+            f"light {obj.name}: cone {math.degrees(data.spot_size):.1f} degrees, blend {data.spot_blend:.4f}, "
+            f"{len(light.keys)} keys, first {tuple(round(c, 3) for c in first_color)} at {first_watts:.5f} W"
+            + (", dark for the whole shot" if dark else "")
+        )
+
+    scene.frame_set(1)
+    print(
+        f"lights {scene.name}: {len(report.lights)} spot lights, worst place {worst_place:.2e} m, "
+        f"worst aim {worst_aim:.2e}, {frames_checked} keyed frames compared"
+    )
+    check(worst_place < 1.0e-5, f"{scene.name}: a light is {worst_place:.2e} m off its place")
+    check(worst_aim < AIM_TOLERANCE, f"{scene.name}: a light's -Z is {worst_aim:.2e} off its direction")
+
+
+def check_light_keys_follow_the_camera(scene, shot):
+    """On a take whose plate holds a frame, a light's key is on the frame the camera is keyed
+    on for the key's plate frame, not on the plate frame's own number. A key past the shot's
+    last plate frame is put on the last frame and reported once."""
+    rate = scene.render.fps / scene.render.fps_base
+    period = 1.0e6 / rate
+    # The plate holds its second frame for two frames more
+    frames = [
+        dataclasses.replace(frame, time_us=frame.time_us + (round(2 * period) if index >= 2 else 0))
+        for index, frame in enumerate(shot.frames)
+    ]
+    count = len(frames)
+    light = dataclasses.replace(
+        shot.lights[0],
+        name="held plate check",
+        keys=[(0, 255, 0, 0), (2, 0, 255, 0), (3, 0, 0, 255), (count + 4, 255, 255, 255), (count + 9, 0, 128, 128)],
+    )
+    held_shot = dataclasses.replace(shot, frames=frames, lights=[light])
+    numbers = frame_numbers(held_shot, rate)
+    check(numbers[2] == 5 and numbers[3] == 6, f"the held plate's frames are {numbers}, so the check cannot tell the two rules apart")
+
+    collection = bpy.data.collections.new("held plate check")
+    scene.collection.children.link(collection)
+    report = build_scene.ImportReport()
+    build_scene.add_lights(collection, held_shot, rate, report)
+    for warning in report.warnings:
+        print(f"light warning: {warning}")
+    past = [w for w in report.warnings if "'held plate check'" in w and "past the shot's" in w]
+    check(len(past) == 1 and "2 key(s)" in past[0], "the keys past the last plate frame were not reported once")
+    obj = report.lights[0]
+
+    # (scene frame, the key in view). Frames 3 and 4 show the held plate frame, so the light
+    # still shows its first key, which the plate frame's own number would have ended on frame 3.
+    cases = [(1, 0), (2, 0), (3, 0), (4, 0), (numbers[2], 1), (numbers[3], 2), (numbers[-1] - 1, 2), (numbers[-1], 4)]
+    for number, key in cases:
+        expected = light_values(light, light.keys[key][1:])
+        color, energy = light_at(scene, obj, number)
+        check(
+            max(abs(a - b) for a, b in zip(color, expected[0])) < 1.0e-5 and abs(energy - expected[1]) < 1.0e-7,
+            f"held plate, frame {number}: the light shows {tuple(round(c, 3) for c in color)} at {energy:.5f} W, not key {key}",
+        )
+    print(f"light keys on a held plate: plate frames on {numbers}, keys on {[k[0] for k in light_keys_by_frame(held_shot, light, rate)[0]]}")
+
+    data, action = obj.data, obj.data.animation_data.action
+    bpy.data.objects.remove(obj)
+    bpy.data.lights.remove(data)
+    bpy.data.actions.remove(action)
+    bpy.data.collections.remove(collection)
+    scene.frame_set(1)
+
+
+def check_light_without_cone_or_range(scene, shot):
+    """The editor clamps neither the cone angle nor the range, so a light can carry 0 for both:
+    it gets Blender's narrowest cone, and no distance for EEVEE to stop it at."""
+    light = dataclasses.replace(shot.lights[0], name="no cone check", cone_angle_degrees=0.0, cone_range_meters=0.0)
+    collection = bpy.data.collections.new("no cone check")
+    scene.collection.children.link(collection)
+    report = build_scene.ImportReport()
+    build_scene.add_lights(collection, dataclasses.replace(shot, lights=[light]), scene.render.fps / scene.render.fps_base, report)
+    obj = report.lights[0]
+    check_light_cone(obj, light)
+    check(abs(math.degrees(obj.data.spot_size) - 1.0) < 1.0e-3, "a light with no cone angle did not get Blender's narrowest cone")
+    print(f"light with no cone angle or range: cone {math.degrees(obj.data.spot_size):.1f} degrees, custom distance {obj.data.use_custom_distance}")
+    data, action = obj.data, obj.data.animation_data.action
+    bpy.data.objects.remove(obj)
+    bpy.data.lights.remove(data)
+    bpy.data.actions.remove(action)
+    bpy.data.collections.remove(collection)
+
+
+def check_synthetic_lights(shot, report):
+    """The synthetic shot's lights are the cases the check is meant to see."""
+    check([obj.name.split(" (")[0] for obj in report.lights] == ["LIGHT_gen_0", "LIGHT_gen_1"], "the synthetic spot lights are not both made, in order")
+    check(any("'LIGHT_grid_0' is skipped" in w for w in report.warnings), "the light of an unknown kind gave no warning")
+    check(len(shot.lights[0].keys) > 1 and shot.lights[0].keys[1][0] > 0, "the synthetic light has no key after the first frame")
+    check(all(max(key[1:]) == 0 for key in shot.lights[1].keys), "the synthetic shot has no light that stays dark")
+
+
 def check_imported_shot(scene, shot, report):
     """What every import is checked for: the camera, the frame range, the reprojection, the
-    avatars, the sound strips and the shapes."""
+    avatars, the sound strips, the lights and the shapes."""
     check(report.scene is scene, f"the report of {shot.folder.name} names another scene")
     check(scene.camera is report.camera, f"{scene.name}: the scene camera is not the imported one")
-    plate_rate = scene.render.fps / scene.render.fps_base
-    check(scene.frame_end == max(frame_numbers(shot, plate_rate)), f"{scene.name}: the frame range does not cover the track")
+    check(report.plate_rate > 0.0, f"{scene.name}: the report does not hold the rate the import keyed at")
+    scene_rate = scene.render.fps / scene.render.fps_base
+    check(abs(scene_rate - report.plate_rate) <= 1.0e-6 * report.plate_rate, f"{scene.name}: the scene runs at {scene_rate}, not the plate's {report.plate_rate}")
+    check(scene.frame_end == max(frame_numbers(shot, report.plate_rate)), f"{scene.name}: the frame range does not cover the track")
     check_reprojection(scene, shot, report)
     report_avatars(shot, report)
     check_sound_strips(scene, shot, report)
+    check_lights(scene, shot, report)
     if shot.shapes:
         return check_shapes(scene, shot, report)
     return {}
@@ -603,6 +798,8 @@ def check_recording_names(shots, reports):
         for obj in scene.objects:
             if obj.animation_data is not None and obj.animation_data.action is not None:
                 named.append(obj.animation_data.action)
+        for obj in report.lights:
+            named.extend([obj.data, obj.data.animation_data.action])
         for datablock in named:
             check(
                 label in datablock.name and not re.search(r"\.\d{3}$", datablock.name),
@@ -633,7 +830,7 @@ def check_recording(path):
 
 
 def check_synthetic_recording(work_dir):
-    folder = synthetic_shot.write_synthetic_recording(Path(work_dir) / "recording", with_shapes=True)
+    folder = synthetic_shot.write_synthetic_recording(Path(work_dir) / "recording", with_shapes=True, with_lights=True)
     for name, _, _, frame_count, _ in synthetic_shot.RECORDING_SHOTS:
         write_texture_movies(folder / name, frame_count)
     manifest = folder / RECORDING_MANIFEST_NAME
@@ -664,8 +861,9 @@ def check_synthetic_recording(work_dir):
     check([shot.folder.name for shot in shots] == names, "the recording's shots are not in shot order")
     meshes = [shot.meshes[0].path for shot in shots]
     check(meshes[0] == meshes[1] and "shared" in meshes[0].parts, "the shots do not share the mesh in shared/meshes")
-    for report in reports:
+    for shot, report in zip(shots, reports):
         check_synthetic_mesh_placement(report)
+        check_synthetic_lights(shot, report)
     check(
         reports[0].scene.frame_end != reports[1].scene.frame_end,
         "the two shots' scenes have the same frame range, so the check cannot tell them apart",
@@ -687,7 +885,7 @@ def main():
             check_recording(Path(arguments[0]))
         else:
             if synthetic:
-                folder = synthetic_shot.write_synthetic_shot(Path(work_dir) / "shot", with_shapes=True)
+                folder = synthetic_shot.write_synthetic_shot(Path(work_dir) / "shot", with_shapes=True, with_lights=True)
                 write_texture_movies(folder, synthetic_shot.FRAME_COUNT)
             else:
                 folder = Path(arguments[0])
@@ -696,6 +894,9 @@ def main():
             print_report(report)
             check_imported_shot(scene, shot, report)
             if synthetic:
+                check_synthetic_lights(shot, report)
+                check_light_keys_follow_the_camera(scene, shot)
+                check_light_without_cone_or_range(scene, shot)
                 check_shape_render(scene, shot, report, work_dir)
                 check_texture_frame_count_warnings(scene, shot)
                 check_unusable_stems_are_skipped(scene, shot, work_dir)

@@ -2,7 +2,8 @@
 
 Pure Python. The plate is not a real movie: the import warns and carries on without one.
 The audio stems are real WAV files. With shapes, the texture movies are not written: the
-Blender checks render the one they need and leave the other missing.
+Blender checks render the one they need and leave the other missing. With lights, the shot
+names a lights.json.
 """
 
 from __future__ import annotations
@@ -360,8 +361,61 @@ def shapes_block(frame_count):
     return textures, shapes
 
 
+def light_local_to_world(index):
+    """A turn about +Y and a tilt about +X, and a move, so a light shines down and aside from
+    above the table and a wrong composition shows."""
+    yaw = math.radians(35.0 + 50.0 * index)
+    pitch = math.radians(-60.0 + 20.0 * index)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    # yaw @ pitch
+    return [
+        [cy, sy * sp, sy * cp, 0.4 - 0.3 * index],
+        [0.0, cp, -sp, 2.0 + 0.1 * index],
+        [-sy, cy * sp, cy * cp, -0.2 * index],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+# (name, kind, cone angle in degrees, cone range in meters, max wattage, lumens per watt, keys).
+# The first changes colour, goes dark and comes back. The second is dark for the whole shot.
+# The last is of a kind the import does not build.
+LIGHTS = [
+    ("LIGHT_gen_0", "spot", 90.0, 0.3, 0.3, 83.0, [[0, 255, 180, 120], [2, 0, 0, 0], [3, 64, 128, 32]]),
+    ("LIGHT_gen_1", "spot", 30.0, 1.5, 10.0, 90.0, [[0, 0, 0, 0]]),
+    ("LIGHT_grid_0", "grid", 90.0, 0.3, 0.3, 83.0, [[0, 255, 255, 255]]),
+]
+
+
+def lights_table(frame_count):
+    return {
+        "format": "mikan-shot-lights",
+        "version": 1,
+        "frame_count": frame_count,
+        "lights": [
+            {
+                "name": name,
+                "kind": kind,
+                "transform": _flatten(light_local_to_world(index)),
+                "cone_angle_degrees": cone_angle,
+                "cone_range_meters": cone_range,
+                "max_wattage": max_wattage,
+                "lumens_per_watt": lumens_per_watt,
+                "keys": keys,
+            }
+            for index, (name, kind, cone_angle, cone_range, max_wattage, lumens_per_watt, keys) in enumerate(LIGHTS)
+        ],
+    }
+
+
 def write_synthetic_shot(
-    folder, with_lighting=True, with_avatars=True, with_audio=True, frame_count=FRAME_COUNT, with_shapes=False
+    folder,
+    with_lighting=True,
+    with_avatars=True,
+    with_audio=True,
+    frame_count=FRAME_COUNT,
+    with_shapes=False,
+    with_lights=False,
 ) -> Path:
     folder = Path(folder)
     (folder / "meshes").mkdir(parents=True, exist_ok=True)
@@ -449,6 +503,10 @@ def write_synthetic_shot(
     if with_shapes:
         manifest["textures"], manifest["shapes"] = shapes_block(frame_count)
 
+    if with_lights:
+        (folder / "lights.json").write_text(json.dumps(lights_table(frame_count)), encoding="utf-8")
+        manifest["lights"] = "lights.json"
+
     (folder / "shot.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return folder
 
@@ -475,16 +533,21 @@ def _move_to_shared(recording: Path, source: Path, kind: str, extension: str) ->
     return f"../shared/{kind}/{name}"
 
 
-def write_synthetic_recording(folder, with_shapes=False) -> Path:
+def write_synthetic_recording(folder, with_shapes=False, with_lights=False) -> Path:
     """A recording of two version 2 shots that share one mesh in shared/meshes. The first
     has the avatar, whose model is in shared/avatars, and the audio stems. With shapes, each
-    shot carries the shapes and textures blocks."""
+    shot carries the shapes and textures blocks. With lights, each names a lights.json."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     listed = []
     for index, (name, scene, scene_id, frame_count, full) in enumerate(RECORDING_SHOTS):
         shot_folder = write_synthetic_shot(
-            folder / name, with_avatars=full, with_audio=full, frame_count=frame_count, with_shapes=with_shapes
+            folder / name,
+            with_avatars=full,
+            with_audio=full,
+            frame_count=frame_count,
+            with_shapes=with_shapes,
+            with_lights=with_lights,
         )
         manifest_path = shot_folder / "shot.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

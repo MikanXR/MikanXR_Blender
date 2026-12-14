@@ -24,6 +24,7 @@ SHARED_FOLDER_NAME = "shared"
 POSE_TRACK_FORMAT = "mikan-pose-track"
 LIGHTING_FORMAT = "mikan-shot-lighting"
 AVATARS_FORMAT = "mikan-shot-avatars"
+LIGHTS_FORMAT = "mikan-shot-lights"
 AVATARS_BINARY_NAME = "avatars.bin"
 MANIFEST_NAME = "shot.json"
 
@@ -150,6 +151,24 @@ class ShotShape:
 
 
 @dataclass
+class ShotLight:
+    """A DMX light of the scene's stage. A spot shines along its local -Z, and its cone angle
+    is the full angle. At full output it emits max_wattage * lumens_per_watt lumens."""
+
+    name: str
+    kind: str
+    # Light local to Mikan world, as it stood when the shot began
+    local_to_world: Matrix
+    cone_angle_degrees: float
+    cone_range_meters: float
+    max_wattage: float
+    lumens_per_watt: float
+    # (plate frame index, red, green, blue) in raw DMX bytes, in frame order, the first on
+    # frame 0. A key holds until the next one.
+    keys: list = field(default_factory=list)
+
+
+@dataclass
 class Shot:
     folder: Path
     producer: str
@@ -168,6 +187,7 @@ class Shot:
     audio: ShotAudio | None = None
     textures: list = field(default_factory=list)
     shapes: list = field(default_factory=list)
+    lights: list = field(default_factory=list)
     version: int = 1
     # Set when the shot is one of a recording's: the recording's id, the shot's place in it,
     # and the scene it recorded
@@ -597,6 +617,79 @@ def load_shapes(block, textures: list, warnings: list) -> list:
     return shapes
 
 
+def _non_negative_number(entry: dict, key: str, label: str) -> float:
+    value = entry.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0.0:
+        raise ShotError(f"{label} has no valid '{key}'.")
+    return float(value)
+
+
+def _read_light_keys(entry: dict, label: str) -> list:
+    values = entry.get("keys")
+    if not isinstance(values, list) or not values:
+        raise ShotError(f"{label} has no 'keys'.")
+    keys = []
+    for value in values:
+        if (
+            not isinstance(value, list)
+            or len(value) != 4
+            or not all(isinstance(v, int) and not isinstance(v, bool) for v in value)
+            or value[0] < 0
+            or not all(0 <= v <= 255 for v in value[1:])
+        ):
+            raise ShotError(f"{label} 'keys' holds an entry that is not a [frame, red, green, blue] key in bytes.")
+        if keys and value[0] <= keys[-1][0]:
+            raise ShotError(f"{label} has keys out of order.")
+        keys.append(tuple(value))
+    # A key holds until the next, so the light has a colour from the first frame only when
+    # its first key is there
+    if keys[0][0] != 0:
+        raise ShotError(f"{label} has its first key on frame {keys[0][0]}, not on frame 0.")
+    return keys
+
+
+LIGHT_KINDS = ("spot",)
+
+
+def load_lights(folder: Path, relative: str, warnings: list, shared: Path | None = None) -> list:
+    """The lights that lights.json names that the add-on builds.
+
+    A light of a kind it does not build is skipped, with a line added to warnings.
+    """
+    path = _member_path(folder, relative, MANIFEST_NAME, shared)
+    table = _read_json(path)
+    _check_format(table, LIGHTS_FORMAT, 1, path.name)
+    _non_negative_int(table, "frame_count", path.name)
+    entries = _require(table, "lights", path.name)
+    if not isinstance(entries, list):
+        raise ShotError(f"{path.name} 'lights' is not a list.")
+
+    lights = []
+    for index, entry in enumerate(entries):
+        label = f"{path.name} light {index}"
+        if not isinstance(entry, dict):
+            raise ShotError(f"{label} is malformed.")
+        name = _name_of(entry, label)
+        kind = entry.get("kind")
+        if kind not in LIGHT_KINDS:
+            warnings.append(f"The light '{name}' is skipped: its kind {kind!r} is not one this add-on builds.")
+            continue
+        lights.append(
+            ShotLight(
+                name=name,
+                kind=kind,
+                local_to_world=matrix_from_row_major(_require(entry, "transform", path.name)),
+                # The editor does not clamp either, so a light can carry a 0 for both
+                cone_angle_degrees=_non_negative_number(entry, "cone_angle_degrees", label),
+                cone_range_meters=_non_negative_number(entry, "cone_range_meters", label),
+                max_wattage=_non_negative_number(entry, "max_wattage", label),
+                lumens_per_watt=_non_negative_number(entry, "lumens_per_watt", label),
+                keys=_read_light_keys(entry, label),
+            )
+        )
+    return lights
+
+
 def _read_recording_keys(manifest: dict, shot: Shot):
     """The keys a shot written as part of a recording carries. Each is optional."""
     recording_id = manifest.get("recording", "")
@@ -708,6 +801,9 @@ def load_shot(path) -> Shot:
 
     if "shapes" in manifest:
         shot.shapes = load_shapes(manifest["shapes"], shot.textures, shot.warnings)
+
+    if "lights" in manifest:
+        shot.lights = load_lights(folder, manifest["lights"], shot.warnings, shared)
 
     return shot
 
@@ -881,6 +977,26 @@ def _hold_by_frame(numbers: list, records: list, first_frame: int) -> list:
         current = first.get(number, current)
         held.append((number, current))
     return held
+
+
+def light_keys_by_frame(shot: Shot, light: ShotLight, plate_rate: float = 0.0):
+    """A light's keys as (Blender frame, red, green, blue), in frame order, and how many of
+    them name a plate frame the shot does not have.
+
+    A key's plate frame is the camera record of that index, so the key goes to the frame the
+    camera keys that record on, and the light changes on the frame the plate shows the change.
+    A key past the last record goes to the last record's frame. Two keys due on one frame
+    leave the later one.
+    """
+    numbers = frame_numbers(shot, plate_rate)
+    past_the_end = 0
+    by_frame = {}
+    for index, red, green, blue in light.keys:
+        if index >= len(numbers):
+            past_the_end += 1
+            index = len(numbers) - 1
+        by_frame[numbers[index]] = (red, green, blue)
+    return [(number, *by_frame[number]) for number in sorted(by_frame)], past_the_end
 
 
 def avatar_records_by_frame(shot: Shot, avatar: ShotAvatar, plate_rate: float = 0.0) -> list:

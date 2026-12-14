@@ -11,6 +11,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 - A sun lamp along the estimate's key light direction, switched off. Switch it on for a harder shadow than the estimate alone gives.
 - Each avatar the take recorded, imported from its VRM model and keyed on the frames of the take: the armature's position, its bones, and its shape keys
 - Each quad shape the scene drew as a plane that plays the shape's texture movie, such as a browser window shown on a panel in the room
+- Each DMX spot light of the scene's stage as a spot light, with its colour and power keyed on the frames they changed
 - Each audio stem the take recorded as a sound strip in the scene's sequencer, named by the stem's label, on a channel of its own, starting on the plate's first frame
 - A compositor that multiplies the plate by the Shadow Catcher pass and lays the render over it
 - Cycles with a transparent film, the Standard view transform so the plate keeps its colours, and the scene's resolution, frame rate and frame range set to the take's
@@ -103,6 +104,49 @@ The import makes one plane per quad, named after the shape, in the shot's collec
 
 A plane is seen by the camera only. It casts no shadow and gives no light, so it does not darken or brighten the room through the Shadow Catcher pass, and the scene's character is not lit by it. To light the character from a screen, turn on the plane's ray visibility under Object Properties > Visibility. A plane is not a shadow catcher: it is opaque in the render, so the composite shows it over the plate, and a mesh in front of it hides it.
 
+## Lights
+
+A shot whose scene's stage has DMX spot lights names a `lights.json` under the `lights` key of its `shot.json`. A shot without the key has no lights. The file lists each light with where it stood when the shot began, its cone, its emitter, and the colour it showed over the shot:
+
+```
+{
+	"format": "mikan-shot-lights", "version": 1,
+	"frame_count": 217,
+	"lights": [
+		{"name": "LIGHT_gen_0", "kind": "spot",
+		 "transform": [16 numbers],
+		 "cone_angle_degrees": 90.0, "cone_range_meters": 0.3,
+		 "max_wattage": 0.3, "lumens_per_watt": 83.0,
+		 "keys": [[0, 255, 180, 120], [95, 0, 0, 0]]}
+	]
+}
+```
+
+A light has these members:
+
+- `name`: the name the light takes
+- `kind`: `spot`. A light of another kind is skipped with a warning.
+- `transform`: 16 numbers, row-major, from the light's own space to the world. A spot shines along its own -Z.
+- `cone_angle_degrees`: the full angle of the cone. It may be 0.
+- `cone_range_meters`: the cone's range. It may be 0, for a light with no range.
+- `max_wattage`, `lumens_per_watt`: the emitter. At full output the light gives `max_wattage * lumens_per_watt` lumens.
+- `keys`: `[plate frame, red, green, blue]` entries, the colour in DMX bytes from 0 to 255. The first key is on plate frame 0, and a key holds until the next one.
+
+The import makes one spot light per entry, named after the light, in the shot's collection, placed and aimed by the transform. The light's Spot Size is the cone angle, or 1 degree, Blender's narrowest, for a smaller one, and its Blend puts full strength inside a cone 0.8 of that angle. It casts shadows from a point, so they are hard. Raise the light's Radius for softer ones. Custom Distance is on and set to the cone's range, and off for a light whose range is 0. Cycles takes no notice of it. EEVEE stops the light there, so turn it off or raise it when rendering with EEVEE.
+
+Each key becomes a keyframe of the light's Color and Power on the scene frame the camera is keyed on for the key's plate frame, so the light changes on the frame the plate shows the change, also where the plate holds a frame. A key that names a plate frame past the shot's last is put on the last frame, with a warning. The keyframes are constant, so a colour holds until the next key and nothing fades between two. A key's colour is its bytes divided by the largest of them. Its power comes from the largest byte and the cone:
+
+```
+lumens = max_wattage * lumens_per_watt * largest byte / 255
+Power in watts = lumens / 683 * 2 / (1 - cos(cone angle / 2)) * LIGHT_STRENGTH_SCALE
+```
+
+Blender's Power is radiant watts, the light given off, and not the electrical watts a fixture is rated at, which is why the lumens are divided by 683 lumens per watt. Blender does not gather a spot light's power into its cone: the Power is that of a light shining all round, and the cone keeps only its share. A real fixture puts all its lumens inside its cone, so the import raises the Power by the sphere over the cone's share of it, the last factor. The example light above, 24.9 lumens in a cone of 90 degrees, comes to 0.249 W. A light that was dark for the whole shot is made with a Power of 0.
+
+`LIGHT_STRENGTH_SCALE` is 1. 683 lumens per watt holds for green light alone, and the Blender manual's own table of bulbs (an 800 lumen bulb at 2.1 W) works out near 380.
+
+So the powers are a starting point, not a match, and the scale is the knob to turn. To make every light brighter or dimmer, change `LIGHT_STRENGTH_SCALE` in the add-on's `convert.py` before the import, or scale the keyframes of Power in the Graph Editor after it.
+
 ## Known limits
 
 - The lighting estimate is low frequency. It lights matte surfaces well and gives a glossy surface nothing to reflect.
@@ -110,6 +154,9 @@ A plane is seen by the camera only. It casts no shadow and gives no light, so it
 - The view transform is set to Standard. AgX or Filmic would grade the plate along with the render.
 - An audio stem's drift against the plate is reported and not corrected.
 - Only model stencils are exported. The per-frame occlusion matte is not.
+- The lighting estimate was taken from the real set, which the real fixtures were already lighting. The world and the imported spot lights can therefore count the same light twice. Lower the world's strength or the lights' power to taste.
+- A light that moved during the shot stays where it stood when the shot began.
+- Only spot lights are imported. Pixel grids are not exported.
 - Only quad shapes are imported. A texture movie is opaque, so a picture with transparent parts shows them as the movie's colour. A plane shows its picture as an emission and takes no light.
 - An avatar whose model the take does not hold is skipped with a warning. A client does not upload the model of a restricted avatar.
 - A VRM whose license asks for confirmation does not import from a script. Such an avatar is skipped with a warning.
@@ -132,4 +179,4 @@ blender --background --factory-startup --python tests/blender_checks.py -- <shot
 blender --background --factory-startup --python tests/blender_checks.py -- <recording folder>/recording.json
 ```
 
-A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length. Its shapes include one of each case: a quad whose movie the checks write through Blender's own encoder, a second quad sharing that movie, one whose movie is missing, one without a picture, one naming a texture the shot does not list, and a shape of an unknown kind. The checks hold each plane's corners to the shot's camera as they hold the meshes, read the picture back from a render on two frames, and check the material's movie and its timing. The synthetic recording has two shots of different lengths that share one mesh in `shared/meshes`. The first has the avatar, with its model in `shared/avatars`, and the audio stems. Both carry the shapes, and the checks hold that each scene plays a movie image of its own, so each keeps its own timing.
+A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length. Its shapes include one of each case: a quad whose movie the checks write through Blender's own encoder, a second quad sharing that movie, one whose movie is missing, one without a picture, one naming a texture the shot does not list, and a shape of an unknown kind. The checks hold each plane's corners to the shot's camera as they hold the meshes, read the picture back from a render on two frames, and check the material's movie and its timing. The synthetic recording has two shots of different lengths that share one mesh in `shared/meshes`. The first has the avatar, with its model in `shared/avatars`, and the audio stems. Both carry the shapes, and the checks hold that each scene plays a movie image of its own, so each keeps its own timing. The synthetic shots also carry three lights: a spot that changes colour, goes dark and comes back, a spot that is dark throughout, and a light of an unknown kind. The checks hold each spot's place, that its -Z points along the shot's light direction, its cone, and its colour and power on every frame, half a frame before each key included. A second pass keys a light on a take whose plate holds a frame, and holds that each key waits for the frame the camera is keyed on, and that keys past the last plate frame land on the last frame with one warning.
