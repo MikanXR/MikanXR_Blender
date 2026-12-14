@@ -828,6 +828,186 @@ def test_quad_corners_put_the_picture_top_at_plus_y_and_its_left_at_minus_x():
         assert v == (1.0 if y > 0.0 else 0.0)
 
 
+def _surfaces_shot(tmp_path, change=None):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_shapes=True, with_surfaces=True)
+    if change is not None:
+        _rewrite_manifest(folder, change)
+    return shot_module.load_shot(folder)
+
+
+# Where the surfaces and their textures start in a shot that has the quads too
+FIRST_SURFACE = len(synthetic_shot.SHAPES)
+FIRST_SURFACE_TEXTURE = len(synthetic_shot.TEXTURES)
+
+
+def test_a_texture_without_a_layout_is_opaque_and_one_may_be_colour_and_alpha(tmp_path):
+    shot = _surfaces_shot(tmp_path)
+    layouts = {texture.name: texture.layout for texture in shot.textures}
+    assert layouts == {"SRC_Browser": "", "SRC_Missing": "", "SRC_Character": "color_alpha", "SRC_Hologram": "depth_alpha"}
+    character = next(texture for texture in shot.textures if texture.name == "SRC_Character")
+    # The size is the picture's, not the movie's
+    assert (character.width, character.height) == (synthetic_shot.TEXTURE_WIDTH, synthetic_shot.TEXTURE_HEIGHT)
+
+
+def test_loads_the_synthetic_surfaces(tmp_path):
+    shot = _surfaces_shot(tmp_path)
+    # The quads are read as before
+    assert [shape.name for shape in shot.shapes] == [name for name, kind, *_ in synthetic_shot.SHAPES if kind == "quad"]
+    assert [surface.name for surface in shot.surfaces] == [
+        "SHP_Character",
+        "SHP_Poster",
+        "SHP_Ghost",
+        "SHP_Mannequin",
+        "SHP_Hologram",
+        "SHP_Phantom",
+    ]
+    first = shot.surfaces[0]
+    assert first.mesh_path == (shot.folder / "meshes" / "character.glb").resolve() and first.mesh_path.is_file()
+    assert first.local_to_world == synthetic_shot.surface_local_to_world(0)
+    assert (first.alpha_cutoff, first.casts_shadow, first.double_sided) == (0.25, True, True)
+    assert (first.material, first.sampler, first.texture) == ("surfaceCutout", "rgbaTexture", "SRC_Character")
+    assert shot.surfaces[1].casts_shadow is False and shot.surfaces[2].double_sided is False
+    blank = shot.surfaces[3]
+    assert (blank.texture, blank.material, blank.sampler) == (None, "", "")
+
+
+def test_a_surface_takes_the_defaults_for_what_it_leaves_out(tmp_path):
+    def change(manifest):
+        for key in ("alpha_cutoff", "casts_shadow", "double_sided"):
+            manifest["shapes"][FIRST_SURFACE].pop(key)
+
+    first = _surfaces_shot(tmp_path, change).surfaces[0]
+    # Both faces, as the live surface draws
+    assert (first.alpha_cutoff, first.casts_shadow, first.double_sided) == (0.5, True, True)
+
+
+def test_a_quad_that_leaves_out_double_sided_is_single_sided(tmp_path):
+    shot = _surfaces_shot(tmp_path, lambda m: m["shapes"][0].pop("double_sided"))
+    assert shot.shapes[0].double_sided is False
+
+
+def test_a_surface_may_cut_nothing_or_all_but_full_alpha(tmp_path):
+    for index, cutoff in enumerate((0, 1.0)):
+        shot = _surfaces_shot(tmp_path / str(index), lambda m: m["shapes"][FIRST_SURFACE].update(alpha_cutoff=cutoff))
+        assert shot.surfaces[0].alpha_cutoff == cutoff
+
+
+def test_a_shape_whose_texture_has_an_unknown_layout_keeps_no_picture_with_a_warning(tmp_path):
+    shot = _surfaces_shot(tmp_path)
+    hologram = next(surface for surface in shot.surfaces if surface.name == "SHP_Hologram")
+    assert hologram.texture is None
+    assert any("'SHP_Hologram'" in w and "'SRC_Hologram'" in w and "'depth_alpha'" in w for w in shot.warnings)
+    assert not any("'SHP_Hologram' is skipped" in w for w in shot.warnings)
+
+    # A quad that shows such a texture keeps no picture either
+    shot = _surfaces_shot(tmp_path / "quad", lambda m: m["shapes"][0].update(texture="SRC_Hologram"))
+    assert shot.shapes[0].name == "SHP_TierList" and shot.shapes[0].texture is None
+    assert any("'SHP_TierList'" in w and "'depth_alpha'" in w and "no picture" in w for w in shot.warnings)
+
+
+def test_the_synthetic_surface_with_no_mesh_file_still_loads(tmp_path):
+    shot = _surfaces_shot(tmp_path)
+    phantom = next(surface for surface in shot.surfaces if surface.name == synthetic_shot.SURFACE_WITHOUT_MESH_FILE)
+    assert not phantom.mesh_path.is_file()
+
+
+def test_a_shape_of_an_unknown_kind_beside_the_surfaces_is_skipped_with_a_warning(tmp_path):
+    shot = _surfaces_shot(tmp_path)
+    assert all(shape.name != "SHP_Cloud" for shape in shot.shapes + shot.surfaces)
+    assert any("'SHP_Cloud' is skipped" in w and "'volume'" in w for w in shot.warnings)
+
+
+def test_a_surface_naming_an_unlisted_texture_keeps_no_picture_with_a_warning(tmp_path):
+    shot = _surfaces_shot(tmp_path, lambda m: m["shapes"][FIRST_SURFACE].update(texture="SRC_Unlisted"))
+    assert shot.surfaces[0].texture is None
+    assert any("'SHP_Character'" in w and "which the shot does not list" in w for w in shot.warnings)
+
+
+def test_a_surface_without_a_mesh_is_skipped_with_a_warning(tmp_path):
+    shot = _surfaces_shot(tmp_path, lambda m: m["shapes"][FIRST_SURFACE].pop("mesh"))
+    assert [surface.name for surface in shot.surfaces][:3] == ["SHP_Poster", "SHP_Ghost", "SHP_Mannequin"]
+    assert any("'SHP_Character' is skipped" in w and "no mesh" in w for w in shot.warnings)
+
+
+def test_a_surface_whose_mesh_is_missing_still_loads(tmp_path):
+    shot = _surfaces_shot(tmp_path, lambda m: m["shapes"][FIRST_SURFACE].update(mesh="meshes/absent.glb"))
+    assert shot.surfaces[0].mesh_path == (shot.folder / "meshes" / "absent.glb").resolve()
+
+
+def test_a_version_2_shot_of_a_recording_shares_its_surface_mesh(tmp_path):
+    folder = synthetic_shot.write_synthetic_recording(tmp_path / "recording", with_shapes=True, with_surfaces=True)
+    recording = shot_module.load_recording(folder)
+    meshes = [shot_module.load_shot(entry.folder).surfaces[0].mesh_path for entry in recording.shots]
+    assert meshes[0] == meshes[1] and meshes[0].parent == (folder / "shared" / "meshes").resolve()
+    assert meshes[0].is_file()
+
+
+def test_a_version_1_shot_refuses_a_surface_mesh_in_the_shared_folder(tmp_path):
+    with pytest.raises(shot_module.ShotError, match="outside the shot folder"):
+        _surfaces_shot(tmp_path, lambda m: m["shapes"][FIRST_SURFACE].update(mesh="../shared/meshes/character.glb"))
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda m: m["textures"][FIRST_SURFACE_TEXTURE].update(layout=3), "texture 2 has no valid 'layout'"),
+        (lambda m: m["textures"][FIRST_SURFACE_TEXTURE].update(layout=""), "texture 2 has no valid 'layout'"),
+        (lambda m: m["textures"][FIRST_SURFACE_TEXTURE].update(layout=None), "texture 2 has no valid 'layout'"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(mesh=7), "empty member"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(mesh="../../outside.glb"), "outside the shot folder"),
+        (lambda m: m["shapes"][FIRST_SURFACE].pop("transform"), "no 'transform'"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(transform=[1.0] * 15), "16 numbers"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(alpha_cutoff=-0.1), "shape 6 has no valid 'alpha_cutoff'"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(alpha_cutoff=1.5), "shape 6 has no valid 'alpha_cutoff'"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(alpha_cutoff="0.5"), "shape 6 has no valid 'alpha_cutoff'"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(alpha_cutoff=True), "shape 6 has no valid 'alpha_cutoff'"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(casts_shadow=1), "'casts_shadow' is not true or false"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(double_sided="no"), "'double_sided' is not true or false"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(texture=4), "'texture' is not a string"),
+        (lambda m: m["shapes"][FIRST_SURFACE].update(name=""), "shape 6 has no valid 'name'"),
+    ],
+)
+def test_refuses_malformed_surfaces_and_layouts(tmp_path, change, message):
+    with pytest.raises(shot_module.ShotError, match=message):
+        _surfaces_shot(tmp_path, change)
+
+
+def test_the_surface_strip_is_bent_and_shows_a_crop_of_the_picture():
+    vertices = synthetic_shot.surface_vertices()
+    assert len({position[2] for position, _ in vertices}) > 2
+    assert min(u for _, (u, _) in vertices) > 0.0 and max(u for _, (u, _) in vertices) < 1.0
+    # The picture's top row is at the strip's top, and its left at local -X
+    top = max(vertices, key=lambda vertex: vertex[0][1])
+    left = min(vertices, key=lambda vertex: vertex[0][0])
+    assert top[1][1] == 0.0 and left[1][0] == min(u for _, (u, _) in vertices)
+    for position, (u, v) in vertices:
+        _assert_points_close(synthetic_shot.surface_point(u, v), position)
+
+
+def test_the_surface_mesh_matrix_puts_an_imported_vertex_at_the_converted_world_point():
+    # The glTF importer moves a vertex into Blender's axes, and the mesh matrix places that
+    transform = synthetic_shot.surface_local_to_world(0)
+    matrix = convert.mesh_matrix_to_blender(transform)
+    for position, _ in synthetic_shot.surface_vertices():
+        expected = convert.point_to_blender(_transform_point(transform, position))
+        _assert_points_close(_transform_point(matrix, convert.point_to_blender(position)), expected)
+
+
+def test_srgb_to_linear_at_its_ends_and_its_middle():
+    assert convert.srgb_to_linear(0.0) == 0.0
+    assert convert.srgb_to_linear(1.0) == pytest.approx(1.0)
+    assert convert.srgb_to_linear(0.5) == pytest.approx(0.21404, abs=1.0e-5)
+    assert convert.srgb_to_linear(0.04) == pytest.approx(0.04 / 12.92)
+
+
+def test_picture_u_range_stops_at_the_first_and_last_pixel_centres():
+    low, high = convert.picture_u_range(64)
+    assert (low, high) == (pytest.approx(0.5 / 64), pytest.approx(63.5 / 64))
+    # Halved into a movie of twice the width, both ends are pixel centres of their own half
+    assert low * 0.5 * 128 == pytest.approx(0.5) and (0.5 + high * 0.5) * 128 == pytest.approx(127.5)
+    assert high * 0.5 * 128 == pytest.approx(63.5) and (0.5 + low * 0.5) * 128 == pytest.approx(64.5)
+
+
 def _lights_shot(tmp_path, change=None):
     """A synthetic shot with lights. change, when given, edits lights.json before the load."""
     folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_lights=True)

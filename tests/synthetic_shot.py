@@ -2,8 +2,9 @@
 
 Pure Python. The plate is not a real movie: the import warns and carries on without one.
 The audio stems are real WAV files. With shapes, the texture movies are not written: the
-Blender checks render the one they need and leave the other missing. With lights, the shot
-names a lights.json.
+Blender checks render the one they need and leave the other missing. With surfaces, the shot
+holds a bent mesh and names a colour and alpha movie, which the Blender checks render too.
+With lights, the shot names a lights.json.
 """
 
 from __future__ import annotations
@@ -88,33 +89,43 @@ def _flatten(matrix):
     return [value for row in matrix for value in row]
 
 
-def _write_glb(path: Path):
-    positions = b"".join(struct.pack("<3f", *v) for v in QUAD_VERTICES)
-    indices = struct.pack(f"<{len(QUAD_INDICES)}H", *QUAD_INDICES)
-    indices += b"\x00" * ((4 - len(indices) % 4) % 4)
-    binary = positions + indices
+def _write_glb(path: Path, vertices=QUAD_VERTICES, indices=QUAD_INDICES, uvs=None, name="quad"):
+    """A GLB of one mesh. uvs, when given, are one glTF (u, v) per vertex, v = 0 at the top."""
+    positions = b"".join(struct.pack("<3f", *v) for v in vertices)
+    index_bytes = struct.pack(f"<{len(indices)}H", *indices)
+    index_bytes += b"\x00" * ((4 - len(index_bytes) % 4) % 4)
+    binary = positions + index_bytes
+    views = [
+        {"buffer": 0, "byteOffset": 0, "byteLength": len(positions), "target": 34962},
+        {"buffer": 0, "byteOffset": len(positions), "byteLength": len(indices) * 2, "target": 34963},
+    ]
+    accessors = [
+        {
+            "bufferView": 0,
+            "componentType": 5126,
+            "count": len(vertices),
+            "type": "VEC3",
+            "min": [min(v[axis] for v in vertices) for axis in range(3)],
+            "max": [max(v[axis] for v in vertices) for axis in range(3)],
+        },
+        {"bufferView": 1, "componentType": 5123, "count": len(indices), "type": "SCALAR"},
+    ]
+    attributes = {"POSITION": 0}
+    if uvs is not None:
+        coordinates = b"".join(struct.pack("<2f", *uv) for uv in uvs)
+        views.append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(coordinates), "target": 34962})
+        accessors.append({"bufferView": 2, "componentType": 5126, "count": len(uvs), "type": "VEC2"})
+        attributes["TEXCOORD_0"] = 2
+        binary += coordinates
     document = {
         "asset": {"version": "2.0"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
-        "nodes": [{"mesh": 0, "name": "quad"}],
-        "meshes": [{"name": "quad", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "nodes": [{"mesh": 0, "name": name}],
+        "meshes": [{"name": name, "primitives": [{"attributes": attributes, "indices": 1}]}],
         "buffers": [{"byteLength": len(binary)}],
-        "bufferViews": [
-            {"buffer": 0, "byteOffset": 0, "byteLength": len(positions), "target": 34962},
-            {"buffer": 0, "byteOffset": len(positions), "byteLength": len(QUAD_INDICES) * 2, "target": 34963},
-        ],
-        "accessors": [
-            {
-                "bufferView": 0,
-                "componentType": 5126,
-                "count": len(QUAD_VERTICES),
-                "type": "VEC3",
-                "min": [-0.5, 0.0, -0.5],
-                "max": [0.5, 0.0, 0.5],
-            },
-            {"bufferView": 1, "componentType": 5123, "count": len(QUAD_INDICES), "type": "SCALAR"},
-        ],
+        "bufferViews": views,
+        "accessors": accessors,
     }
     text = json.dumps(document).encode("utf-8")
     text += b" " * ((4 - len(text) % 4) % 4)
@@ -361,6 +372,130 @@ def shapes_block(frame_count):
     return textures, shapes
 
 
+# The surface's mesh, in the surface's own space: a strip two columns wide whose rows bend
+# back toward -Z as they go up. Each row is (local y, local z, picture v down from the top).
+SURFACE_MESH_FILE = "meshes/character.glb"
+# The surface whose mesh file is never written, and the file it names
+SURFACE_WITHOUT_MESH_FILE = "SHP_Phantom"
+SURFACE_ABSENT_MESH_FILE = "meshes/phantom.glb"
+SURFACE_ROWS = [(-0.3, 0.0, 1.0), (-0.1, 0.0, 2.0 / 3.0), (0.1, -0.03, 1.0 / 3.0), (0.3, -0.1, 0.0)]
+# The strip shows a crop of the picture's width: (local x, picture u) of its two edges
+SURFACE_COLUMNS = [(-0.2, 0.1), (0.2, 0.9)]
+
+
+def surface_vertices():
+    """(local position, glTF (u, v)) per vertex, row by row from the bottom, left then right."""
+    return [((x, y, z), (u, v)) for y, z, v in SURFACE_ROWS for x, u in SURFACE_COLUMNS]
+
+
+def surface_indices():
+    """Two triangles per pair of rows, counter-clockwise seen from local +Z."""
+    indices = []
+    for row in range(len(SURFACE_ROWS) - 1):
+        a, b, c, d = 2 * row, 2 * row + 1, 2 * row + 3, 2 * row + 2
+        indices += [a, b, c, a, c, d]
+    return indices
+
+
+def surface_point(u, v_down):
+    """The local point of the strip that shows the picture at (u, v), v down from the top row."""
+    (x0, u0), (x1, u1) = SURFACE_COLUMNS
+    x = x0 + (x1 - x0) * (u - u0) / (u1 - u0)
+    for (y_low, z_low, v_low), (y_high, z_high, v_high) in zip(SURFACE_ROWS, SURFACE_ROWS[1:]):
+        if v_high <= v_down <= v_low:
+            t = (v_low - v_down) / (v_low - v_high)
+            return (x, y_low + (y_high - y_low) * t, z_low + (z_high - z_low) * t)
+    raise ValueError(f"the strip has no row at v {v_down}")
+
+
+def surface_alpha(u):
+    """The colour and alpha movie's alpha at a picture u: nothing at the sides, whole in the
+    middle, and a band at half beside it."""
+    if SURFACE_ALPHA_OPAQUE[0] <= u < SURFACE_ALPHA_OPAQUE[1]:
+        return 1.0
+    if SURFACE_ALPHA_HALF[0] <= u < SURFACE_ALPHA_HALF[1]:
+        return 0.5
+    return 0.0
+
+
+SURFACE_ALPHA_OPAQUE = (0.3, 0.6)
+SURFACE_ALPHA_HALF = (0.6, 0.75)
+
+# (name, file, layout). Appended to the shot's textures. The first is the colour and alpha
+# movie, which the Blender checks render. The last has a layout the import does not read.
+SURFACE_TEXTURES = [
+    ("SRC_Character", "textures/SRC_Character.mp4", "color_alpha"),
+    ("SRC_Hologram", "textures/SRC_Hologram.mp4", "depth_alpha"),
+]
+
+# (name, kind, texture, alpha cutoff, casts shadow, double sided). Appended to the shot's
+# shapes. The surfaces the import builds come first, in order: one cut out by its alpha, one
+# showing an opaque movie, one whose movie is missing, one without a picture, and one whose
+# texture has an unknown layout, which is dark for it. The last two are skipped: one names a
+# mesh file the shot does not hold, and one is of an unknown kind.
+SURFACES = [
+    ("SHP_Character", "surface", "SRC_Character", 0.25, True, True),
+    ("SHP_Poster", "surface", "SRC_Browser", 0.5, False, True),
+    ("SHP_Ghost", "surface", "SRC_Missing", 0.5, True, False),
+    ("SHP_Mannequin", "surface", None, 0.5, True, True),
+    ("SHP_Hologram", "surface", "SRC_Hologram", 0.5, True, True),
+    ("SHP_Phantom", "surface", "SRC_Character", 0.5, True, True),
+    ("SHP_Cloud", "volume", "SRC_Character", 0.5, True, True),
+]
+
+
+def surface_local_to_world(index):
+    """A turn about +Y and a tilt about +X, and a move, each surface on its own spot."""
+    yaw = math.radians(-25.0 + 20.0 * index)
+    pitch = math.radians(-8.0)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    # yaw @ pitch
+    return [
+        [cy, sy * sp, sy * cp, 0.5 - 0.3 * index],
+        [0.0, cp, -sp, 1.1],
+        [-sy, cy * sp, cy * cp, -0.9 + 0.1 * index],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+def surfaces_block(frame_count):
+    """The textures and shapes a shot with surfaces adds to its blocks."""
+    textures = [
+        {
+            "name": name,
+            "file": file,
+            "width": TEXTURE_WIDTH,
+            "height": TEXTURE_HEIGHT,
+            "frame_count": frame_count,
+            "layout": layout,
+        }
+        for name, file, layout in SURFACE_TEXTURES
+    ]
+    shapes = []
+    for index, (name, kind, texture, alpha_cutoff, casts_shadow, double_sided) in enumerate(SURFACES):
+        entry = {
+            "name": name,
+            "kind": kind,
+            "mesh": SURFACE_ABSENT_MESH_FILE if name == SURFACE_WITHOUT_MESH_FILE else SURFACE_MESH_FILE,
+            "transform": _flatten(surface_local_to_world(index)),
+            "alpha_cutoff": alpha_cutoff,
+            "casts_shadow": casts_shadow,
+            "double_sided": double_sided,
+        }
+        if texture is not None:
+            entry.update(material="surfaceCutout", sampler="rgbaTexture", texture=texture)
+        shapes.append(entry)
+    return textures, shapes
+
+
+def write_surface_mesh(path: Path):
+    vertices = surface_vertices()
+    _write_glb(
+        path, [position for position, _ in vertices], surface_indices(), [uv for _, uv in vertices], name="character"
+    )
+
+
 def light_local_to_world(index):
     """A turn about +Y and a tilt about +X, and a move, so a light shines down and aside from
     above the table and a wrong composition shows."""
@@ -416,6 +551,7 @@ def write_synthetic_shot(
     frame_count=FRAME_COUNT,
     with_shapes=False,
     with_lights=False,
+    with_surfaces=False,
 ) -> Path:
     folder = Path(folder)
     (folder / "meshes").mkdir(parents=True, exist_ok=True)
@@ -503,6 +639,13 @@ def write_synthetic_shot(
     if with_shapes:
         manifest["textures"], manifest["shapes"] = shapes_block(frame_count)
 
+    if with_surfaces:
+        # After the quads and their textures, when the shot has them
+        textures, shapes = surfaces_block(frame_count)
+        manifest.setdefault("textures", []).extend(textures)
+        manifest.setdefault("shapes", []).extend(shapes)
+        write_surface_mesh(folder / SURFACE_MESH_FILE)
+
     if with_lights:
         (folder / "lights.json").write_text(json.dumps(lights_table(frame_count)), encoding="utf-8")
         manifest["lights"] = "lights.json"
@@ -533,10 +676,11 @@ def _move_to_shared(recording: Path, source: Path, kind: str, extension: str) ->
     return f"../shared/{kind}/{name}"
 
 
-def write_synthetic_recording(folder, with_shapes=False, with_lights=False) -> Path:
+def write_synthetic_recording(folder, with_shapes=False, with_lights=False, with_surfaces=False) -> Path:
     """A recording of two version 2 shots that share one mesh in shared/meshes. The first
     has the avatar, whose model is in shared/avatars, and the audio stems. With shapes, each
-    shot carries the shapes and textures blocks. With lights, each names a lights.json."""
+    shot carries the shapes and textures blocks. With surfaces, each carries the surfaces,
+    whose mesh is shared too. With lights, each names a lights.json."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     listed = []
@@ -548,11 +692,17 @@ def write_synthetic_recording(folder, with_shapes=False, with_lights=False) -> P
             frame_count=frame_count,
             with_shapes=with_shapes,
             with_lights=with_lights,
+            with_surfaces=with_surfaces,
         )
         manifest_path = shot_folder / "shot.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest.update(version=2, recording=RECORDING_ID, shot_index=index, scene={"name": scene, "id": scene_id})
         manifest["meshes"][0]["file"] = _move_to_shared(folder, shot_folder / "meshes" / "table.glb", "meshes", ".glb")
+        if with_surfaces:
+            shared_mesh = _move_to_shared(folder, shot_folder / SURFACE_MESH_FILE, "meshes", ".glb")
+            for shape in manifest["shapes"]:
+                if shape.get("mesh") == SURFACE_MESH_FILE:
+                    shape["mesh"] = shared_mesh
         shutil.rmtree(shot_folder / "meshes")
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 

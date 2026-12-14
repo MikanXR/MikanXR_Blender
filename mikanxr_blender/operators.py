@@ -18,7 +18,7 @@ def _report_import(operator, report: build_scene.ImportReport, shot):
     operator.report(
         {"INFO"},
         f"Imported {shot.frame_count} camera frames, {len(report.mesh_roots)} meshes, "
-        f"{len(report.avatars)} avatars, {len(report.shapes)} shapes, {len(report.lights)} lights and "
+        f"{len(report.avatars)} avatars, {len(report.shapes) + len(report.surfaces)} shapes, {len(report.lights)} lights and "
         f"{len(report.sound_strips)} audio stems "
         f"from {shot.folder.name}.",
     )

@@ -15,7 +15,9 @@ from .shot import (
     ShotAvatar,
     ShotLight,
     ShotShape,
+    ShotSurface,
     ShotTexture,
+    TEXTURE_LAYOUT_COLOR_ALPHA,
     avatar_records_by_frame,
     first_frame_showing,
     frame_numbers,
@@ -40,8 +42,9 @@ AVATAR_SHADING_IMPORTED = "IMPORTED"
 # The scene frame that shows the plate's first frame. A texture movie is timed from it too.
 PLATE_FIRST_FRAME = 1
 
-# A shape's plane is seen by the camera alone. Seen by other rays it would shadow and light the
-# catchers, and the Shadow Catcher pass would carry both onto the plate.
+# A quad's plane, and a surface that casts no shadow, are seen by the camera alone. Seen by
+# other rays a plane would shadow and light the catchers, and the Shadow Catcher pass would
+# carry both onto the plate.
 SHAPE_HIDDEN_FROM_RAYS = ("visible_diffuse", "visible_glossy", "visible_transmission", "visible_volume_scatter", "visible_shadow")
 
 # Below this the estimate is close to uniform ambient and its key light direction means
@@ -63,7 +66,10 @@ class ImportReport:
         self.toon_materials = []
         self.toon_originals = []
         self.sound_strips = []
+        # The quads' planes
         self.shapes = []
+        # The surfaces' meshes, one per surface built
+        self.surfaces = []
         self.lights = []
         self.warnings = []
         self.infos = []
@@ -237,37 +243,48 @@ def _catcher_material():
     return material
 
 
+def _import_gltf(collection, path, name: str, local_to_world, label: str):
+    """Imports a glTF file in Mikan's axes into the collection, under an empty named
+    '<name> Root' that places it by its Mikan transform. Returns (root, objects), or None and
+    why nothing was imported."""
+    before = set(bpy.data.objects)
+    try:
+        bpy.ops.import_scene.gltf(filepath=str(path))
+    except RuntimeError as error:
+        return None, f"could not be imported: {error}"
+    imported = [obj for obj in bpy.data.objects if obj not in before]
+    if not imported:
+        return None, "holds nothing to import"
+
+    # The file's own node is often named as the shot names the mesh, so the empty that
+    # places it takes a name of its own
+    root = bpy.data.objects.new(_name(f"{name} Root", label), None)
+    root.empty_display_size = 0.1
+    collection.objects.link(root)
+    root.matrix_world = Matrix(convert.mesh_matrix_to_blender(local_to_world))
+
+    for obj in imported:
+        _relabel(obj, label)
+        for owner in list(obj.users_collection):
+            owner.objects.unlink(obj)
+        collection.objects.link(obj)
+        if obj.parent is None or obj.parent not in imported:
+            obj.parent = root
+    return root, imported
+
+
 def _import_meshes(context, collection, shot: Shot, report: ImportReport, label: str):
     material = None
     for mesh in shot.meshes:
-        before = set(bpy.data.objects)
-        try:
-            bpy.ops.import_scene.gltf(filepath=str(mesh.path))
-        except RuntimeError as error:
-            report.warn(f"The mesh '{mesh.name}' could not be imported: {error}")
+        root, imported = _import_gltf(collection, mesh.path, mesh.name, mesh.local_to_world, label)
+        if root is None:
+            report.warn(f"The mesh '{mesh.name}' {imported}.")
             continue
-        imported = [obj for obj in bpy.data.objects if obj not in before]
-        if not imported:
-            report.warn(f"The mesh '{mesh.name}' holds nothing to import.")
-            continue
-
-        # The file's own node is often named as the shot names the mesh, so the empty that
-        # places it takes a name of its own
-        root = bpy.data.objects.new(_name(f"{mesh.name} Root", label), None)
-        root.empty_display_size = 0.1
-        collection.objects.link(root)
-        root.matrix_world = Matrix(convert.mesh_matrix_to_blender(mesh.local_to_world))
 
         if material is None:
             material = _catcher_material()
 
         for obj in imported:
-            _relabel(obj, label)
-            for owner in list(obj.users_collection):
-                owner.objects.unlink(obj)
-            collection.objects.link(obj)
-            if obj.parent is None or obj.parent not in imported:
-                obj.parent = root
             if obj.type == "MESH":
                 # The stand-in for the real surface: it takes the shadows the character
                 # casts, and it hides what stands behind it
@@ -863,10 +880,16 @@ def _no_picture_material(label: str):
     return material
 
 
-def _picture_material(texture: ShotTexture, plate_frame_count: int, report: ImportReport, label: str):
-    """An emission of the texture's movie, played one movie frame per plate frame from the
-    scene frame that shows the plate's first frame. None, with the reason, when the movie
-    cannot be loaded."""
+@dataclass
+class _Movie:
+    """A texture movie loaded for one scene, and how many frames of it play."""
+
+    image: object
+    frame_count: int
+
+
+def _load_movie(texture: ShotTexture, plate_frame_count: int, report: ImportReport, label: str):
+    """(movie, "") for the texture's movie, or None and the reason when it cannot be loaded."""
     if not texture.path.is_file():
         return None, f"its texture movie '{texture.path.name}' is missing from the shot folder"
     try:
@@ -875,7 +898,8 @@ def _picture_material(texture: ShotTexture, plate_frame_count: int, report: Impo
         return None, f"its texture movie '{texture.path.name}' could not be loaded: {error}"
     _relabel(image, label)
     image.source = "MOVIE"
-    # The pictures are opaque and sRGB encoded
+    # The pictures are sRGB encoded, and a movie has no alpha channel. A colour and alpha
+    # movie's alpha is the grey of its right half, read as a colour like the rest.
     image.colorspace_settings.name = "sRGB"
     image.alpha_mode = "NONE"
 
@@ -891,36 +915,165 @@ def _picture_material(texture: ShotTexture, plate_frame_count: int, report: Impo
                 f"The texture movie '{texture.path.name}' has {image.frame_duration} frames and the plate has "
                 f"{plate_frame_count}, so its pictures may not line up with the plate's."
             )
+    if texture.layout == TEXTURE_LAYOUT_COLOR_ALPHA and image.size[0] and image.size[0] != 2 * texture.width:
+        report.warn(
+            f"The texture movie '{texture.path.name}' is {image.size[0]} pixels wide, and a colour and alpha movie "
+            f"of a picture {texture.width} wide is {2 * texture.width}."
+        )
+    return _Movie(image, max(1, frame_count)), ""
 
-    material = bpy.data.materials.new(_name(texture.name, label))
-    material.use_backface_culling = False
-    nodes = material.node_tree.nodes
-    links = material.node_tree.links
-    nodes.clear()
 
-    coordinates = nodes.new("ShaderNodeTexCoord")
-    coordinates.location = (-700, 0)
-    picture = nodes.new("ShaderNodeTexImage")
-    picture.location = (-500, 0)
-    picture.image = image
+def _movie_for(movies: dict, texture: ShotTexture, plate_frame_count: int, report: ImportReport, label: str):
+    """The texture's movie, loaded once for the scene however many materials play it."""
+    if texture.name not in movies:
+        movies[texture.name] = _load_movie(texture, plate_frame_count, report, label)
+    return movies[texture.name]
+
+
+def _movie_node(tree, movie: _Movie, vector, location):
+    """An Image Texture that plays the movie in time with the plate, read at a vector socket."""
+    picture = tree.nodes.new("ShaderNodeTexImage")
+    picture.location = location
+    picture.image = movie.image
     picture.interpolation = "Linear"
     picture.extension = "EXTEND"
     # Movie frame N goes with plate frame N, and the plate's first frame is on PLATE_FIRST_FRAME
     picture.image_user.frame_start = PLATE_FIRST_FRAME
     picture.image_user.frame_offset = 0
-    picture.image_user.frame_duration = max(1, frame_count)
+    picture.image_user.frame_duration = movie.frame_count
     picture.image_user.use_cyclic = False
     picture.image_user.use_auto_refresh = True
-    emission = nodes.new("ShaderNodeEmission")
+    tree.links.new(vector, picture.inputs["Vector"])
+    return picture
+
+
+def _picture_vectors(tree, texture: ShotTexture, location):
+    """(colour vector, alpha vector) sockets that read the texture's movie by the mesh's UVs.
+
+    An opaque movie is read by the UVs as they are, and has no alpha vector. A colour and
+    alpha movie holds the colour in its left half and the alpha in its right, so the picture's
+    u goes to u / 2 for the colour and 1 / 2 + u / 2 for the alpha, kept within the picture's
+    pixel centres so a filtered read at its edge takes nothing from the other half.
+    """
+    nodes = tree.nodes
+    x, y = location
+    coordinates = nodes.new("ShaderNodeTexCoord")
+    coordinates.location = (x, y)
+    uv = coordinates.outputs["UV"]
+    if texture.layout != TEXTURE_LAYOUT_COLOR_ALPHA:
+        return uv, None
+
+    separate = nodes.new("ShaderNodeSeparateXYZ")
+    separate.location = (x + 200, y)
+    tree.links.new(uv, separate.inputs["Vector"])
+    clamp = nodes.new("ShaderNodeClamp")
+    clamp.location = (x + 400, y)
+    clamp.inputs["Min"].default_value, clamp.inputs["Max"].default_value = convert.picture_u_range(texture.width)
+    tree.links.new(separate.outputs["X"], clamp.inputs["Value"])
+
+    def half(offset, row):
+        scale = nodes.new("ShaderNodeMath")
+        scale.location = (x + 600, y + row)
+        scale.operation = "MULTIPLY_ADD"
+        tree.links.new(clamp.outputs["Result"], scale.inputs[0])
+        scale.inputs[1].default_value = 0.5
+        scale.inputs[2].default_value = offset
+        combine = nodes.new("ShaderNodeCombineXYZ")
+        combine.location = (x + 800, y + row)
+        tree.links.new(scale.outputs["Value"], combine.inputs["X"])
+        tree.links.new(separate.outputs["Y"], combine.inputs["Y"])
+        return combine.outputs["Vector"]
+
+    return half(0.0, 0), half(0.5, -300)
+
+
+def _picture_material(texture: ShotTexture, movie: _Movie, label: str):
+    """A quad's material: an emission of the texture's movie, played one movie frame per plate
+    frame from the scene frame that shows the plate's first frame. Of a colour and alpha
+    movie it shows the colour, uncut."""
+    material = bpy.data.materials.new(_name(texture.name, label))
+    material.use_backface_culling = False
+    tree = material.node_tree
+    tree.nodes.clear()
+
+    color_vector, _ = _picture_vectors(tree, texture, (-1500, 0))
+    picture = _movie_node(tree, movie, color_vector, (-500, 0))
+    emission = tree.nodes.new("ShaderNodeEmission")
     emission.location = (-200, 0)
     emission.inputs["Strength"].default_value = 1.0
-    output = nodes.new("ShaderNodeOutputMaterial")
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
     output.location = (100, 0)
+    tree.links.new(picture.outputs["Color"], emission.inputs["Color"])
+    tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    return material
 
-    links.new(coordinates.outputs["UV"], picture.inputs["Vector"])
-    links.new(picture.outputs["Color"], emission.inputs["Color"])
-    links.new(emission.outputs["Emission"], output.inputs["Surface"])
-    return material, ""
+
+def _surface_material(surface: ShotSurface, texture: ShotTexture, movie: _Movie, label: str):
+    """A surface's material: the picture as an emission the camera alone sees, cut out where
+    the picture's alpha is under the surface's cutoff.
+
+    The emission's strength is the Light Path node's Is Camera Ray, 1 for a camera ray and 0
+    for any other. So the surface shows its picture and gives the scene no light, and to the
+    rays that light the scene it is a black body with holes: it shadows what is behind its
+    opaque parts and lets the light through the cut ones. Hiding it from those rays instead
+    would lose the shadow of the world's light, which Cycles gathers along them.
+
+    The alpha is the grey of the movie's right half. The image is read as sRGB, so the grey
+    reaches the shader linearised, and the cutoff it is held against is linearised the same
+    way (convert.srgb_to_linear). Alpha at the cutoff is opaque, and a cutoff of 0 cuts
+    nothing. An opaque movie has no alpha half and is not cut.
+
+    A surface that is not double sided is transparent from behind, by Geometry Backfacing,
+    since Cycles takes no notice of use_backface_culling, which is set as well. That holds for
+    camera rays alone (Backfacing times Is Camera Ray). A shadow ray runs from the catcher
+    toward the light, so it meets from behind the very face the light falls on, and a cut for
+    every ray would take the shadow of a surface lit from in front.
+    """
+    material = bpy.data.materials.new(_name(surface.name, label))
+    material.use_backface_culling = not surface.double_sided
+    # No ray but the camera's gets light from it, so sampling it as a light is wasted
+    material.cycles.emission_sampling = "NONE"
+    tree = material.node_tree
+    nodes = tree.nodes
+    nodes.clear()
+
+    color_vector, alpha_vector = _picture_vectors(tree, texture, (-1500, 0))
+    picture = _movie_node(tree, movie, color_vector, (-500, 0))
+    light_path = nodes.new("ShaderNodeLightPath")
+    light_path.location = (-500, 300)
+    emission = nodes.new("ShaderNodeEmission")
+    emission.location = (-200, 0)
+    tree.links.new(picture.outputs["Color"], emission.inputs["Color"])
+    tree.links.new(light_path.outputs["Is Camera Ray"], emission.inputs["Strength"])
+    shown = emission.outputs["Emission"]
+
+    if alpha_vector is not None or not surface.double_sided:
+        transparent = nodes.new("ShaderNodeBsdfTransparent")
+        transparent.location = (-200, -300)
+        clear = transparent.outputs["BSDF"]
+    if alpha_vector is not None:
+        alpha = _movie_node(tree, movie, alpha_vector, (-500, -300))
+        # Nothing below the cutoff, and whole from the cutoff up, the cutoff included
+        below = nodes.new("ShaderNodeMath")
+        below.location = (-200, -150)
+        below.operation = "LESS_THAN"
+        tree.links.new(alpha.outputs["Color"], below.inputs[0])
+        below.inputs[1].default_value = convert.srgb_to_linear(surface.alpha_cutoff)
+        shown = _join_shaders(tree, "ShaderNodeMixShader", shown, clear, (100, 0), factor=below.outputs["Value"])
+    if not surface.double_sided:
+        geometry = nodes.new("ShaderNodeNewGeometry")
+        geometry.location = (-200, -500)
+        behind = nodes.new("ShaderNodeMath")
+        behind.location = (100, -300)
+        behind.operation = "MULTIPLY"
+        tree.links.new(geometry.outputs["Backfacing"], behind.inputs[0])
+        tree.links.new(light_path.outputs["Is Camera Ray"], behind.inputs[1])
+        shown = _join_shaders(tree, "ShaderNodeMixShader", shown, clear, (300, 0), factor=behind.outputs["Value"])
+
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.location = (500, 0)
+    tree.links.new(shown, output.inputs["Surface"])
+    return material
 
 
 def _quad_mesh(shape: ShotShape, name: str):
@@ -935,14 +1088,19 @@ def _quad_mesh(shape: ShotShape, name: str):
     return mesh
 
 
-def add_shapes(collection, shot: Shot, plate_frame_count: int, report: ImportReport, label: str = ""):
+def add_shapes(
+    collection, shot: Shot, plate_frame_count: int, report: ImportReport, label: str = "", movies: dict | None = None
+):
     """A plane per quad shape, showing its texture movie as an emission.
 
     A plane is a picture card and nothing more: it is not a shadow catcher, it is seen only by
     the camera, so it neither shadows nor lights the catchers whose pass darkens the plate,
-    and it renders both faces. Each texture gets one material, which every shape naming it shares.
+    and it renders both faces. Each texture gets one material, which every quad naming it shares.
+
+    movies holds the scene's texture movies by texture name, so the surfaces play the same images.
     """
     textures = {texture.name: texture for texture in shot.textures}
+    movies = {} if movies is None else movies
     materials = {}
     for shape in shot.shapes:
         name = _name(shape.name, label)
@@ -956,13 +1114,91 @@ def add_shapes(collection, shot: Shot, plate_frame_count: int, report: ImportRep
         if shape.texture is None:
             report.info(f"The shape '{shape.name}' has no picture, so it is dark.")
         else:
-            if shape.texture not in materials:
-                materials[shape.texture] = _picture_material(textures[shape.texture], plate_frame_count, report, label)
-            material, reason = materials[shape.texture]
-            if material is None:
+            texture = textures[shape.texture]
+            movie, reason = _movie_for(movies, texture, plate_frame_count, report, label)
+            if movie is None:
                 report.warn(f"The shape '{shape.name}' is dark: {reason}.")
+            else:
+                if shape.texture not in materials:
+                    materials[shape.texture] = _picture_material(texture, movie, label)
+                material = materials[shape.texture]
         obj.data.materials.append(material if material is not None else _no_picture_material(label))
         report.shapes.append(obj)
+
+
+def add_surfaces(
+    context,
+    collection,
+    shot: Shot,
+    plate_frame_count: int,
+    report: ImportReport,
+    label: str = "",
+    movies: dict | None = None,
+):
+    """A mesh per surface shape, showing its texture movie as an emission cut out by its alpha.
+
+    The mesh is the surface's glTF file, imported and placed as the shot's other meshes are,
+    and named after the surface. It is not a shadow catcher and takes no light. A surface
+    that casts a shadow is seen by every ray, as a black body to all but the camera's, so it
+    shadows the catchers through its cutout and lights nothing. One that casts none is seen
+    by the camera alone, as a quad is. Each surface has a material of its own. A surface
+    with no picture to show has the plain dark material in its place: it is lit like any
+    object, and its whole mesh casts a shadow.
+    """
+    textures = {texture.name: texture for texture in shot.textures}
+    movies = {} if movies is None else movies
+    for surface in shot.surfaces:
+        if not surface.mesh_path.is_file():
+            report.warn(
+                f"The shape '{surface.name}' is skipped: its mesh '{surface.mesh_path.name}' is missing from the shot."
+            )
+            continue
+        root, imported = _import_gltf(collection, surface.mesh_path, surface.name, surface.local_to_world, label)
+        if root is None:
+            report.warn(f"The shape '{surface.name}' is skipped: its mesh '{surface.mesh_path.name}' {imported}.")
+            continue
+        meshes = [obj for obj in imported if obj.type == "MESH"]
+        if not meshes:
+            # What the file brought in goes with its objects, so nothing is left without a user
+            brought = {obj.data for obj in imported if obj.data is not None}
+            brought |= {slot.material for obj in imported for slot in obj.material_slots if slot.material is not None}
+            bpy.data.batch_remove(imported + [root])
+            bpy.data.batch_remove([datablock for datablock in brought if datablock.users == 0])
+            report.warn(f"The shape '{surface.name}' is skipped: its mesh '{surface.mesh_path.name}' holds no mesh.")
+            continue
+
+        material = None
+        if surface.texture is None:
+            report.info(f"The shape '{surface.name}' has no picture, so it is dark.")
+        else:
+            texture = textures[surface.texture]
+            movie, reason = _movie_for(movies, texture, plate_frame_count, report, label)
+            if movie is None:
+                report.warn(f"The shape '{surface.name}' is dark: {reason}.")
+            else:
+                material = _surface_material(surface, texture, movie, label)
+                if texture.layout != TEXTURE_LAYOUT_COLOR_ALPHA:
+                    report.info(
+                        f"The shape '{surface.name}' shows the texture '{texture.name}', which has no alpha, "
+                        "so its picture is not cut out."
+                    )
+        if material is None:
+            material = _no_picture_material(label)
+
+        name = _name(surface.name, label)
+        for obj in meshes:
+            obj.data.materials.clear()
+            obj.data.materials.append(material)
+            if not surface.casts_shadow:
+                for visibility in SHAPE_HIDDEN_FROM_RAYS:
+                    setattr(obj, visibility, False)
+        meshes[0].name = name
+        meshes[0].data.name = name
+        report.surfaces.append(meshes[0])
+
+    if shot.surfaces:
+        # The meshes' world matrices follow their new parents
+        context.view_layer.update()
 
 
 def _spot_light(light: ShotLight, keys: list, name: str, label: str):
@@ -1130,7 +1366,10 @@ def _build(context, scene, shot: Shot, with_compositor: bool, label: str, avatar
     _import_meshes(context, collection, shot, report, label)
     _import_avatars(context, collection, shot, plate_rate, report, label, avatar_shading)
     add_sound_strips(scene, shot, plate_rate, report, label)
-    add_shapes(collection, shot, clip.frame_duration if clip is not None else 0, report, label)
+    plate_frame_count = clip.frame_duration if clip is not None else 0
+    movies = {}
+    add_shapes(collection, shot, plate_frame_count, report, label, movies)
+    add_surfaces(context, collection, shot, plate_frame_count, report, label, movies)
     add_lights(collection, shot, plate_rate, report, label)
     if _build_world(scene, shot, label) is None:
         report.warn("The shot carries no lighting, so the world is unchanged. Light the scene by hand.")

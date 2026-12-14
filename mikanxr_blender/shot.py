@@ -126,14 +126,19 @@ class ShotTexture:
     name: str
     # The movie file. The shot may name a file it does not hold.
     path: Path
+    # The picture's size. A colour and alpha movie is twice as wide.
     width: int
     height: int
     frame_count: int
+    # "" for an opaque colour movie. TEXTURE_LAYOUT_COLOR_ALPHA for a movie whose left half is
+    # the picture's straight colour and whose right half is its alpha as grey. Any other
+    # value is one the add-on does not read, and the shapes that show the texture are skipped.
+    layout: str = ""
 
 
 @dataclass
 class ShotShape:
-    """A shape the scene drew. A quad is the rectangle width by height in its local XY plane,
+    """A quad shape the scene drew. A quad is the rectangle width by height in its local XY plane,
     centred on the origin and facing local +Z. The picture's top row is at local +Y and its
     left at local -X, seen from +Z."""
 
@@ -147,6 +152,27 @@ class ShotShape:
     material: str = ""
     sampler: str = ""
     # The name of one of the shot's textures, or None when the shape has no picture
+    texture: str | None = None
+
+
+@dataclass
+class ShotSurface:
+    """A picture on a bent mesh, drawn as an alpha cutout. The mesh is a glTF file in the
+    surface's local space: the picture faces local +Z with +Y up and its left edge at -X, in
+    meters. Its UVs are the picture's, v = 0 at the top row as glTF has it."""
+
+    name: str
+    # The mesh file. The shot may name a file it does not hold.
+    mesh_path: Path
+    # Surface local to Mikan world, as it stood when the shot began. It carries no scale.
+    local_to_world: Matrix
+    # The picture is there where its alpha is at least this. 0 cuts nothing.
+    alpha_cutoff: float = 0.5
+    casts_shadow: bool = True
+    double_sided: bool = True
+    material: str = ""
+    sampler: str = ""
+    # The name of one of the shot's textures, or None when the surface has no picture
     texture: str | None = None
 
 
@@ -186,7 +212,10 @@ class Shot:
     # None when the take recorded no sound
     audio: ShotAudio | None = None
     textures: list = field(default_factory=list)
+    # The quad shapes
     shapes: list = field(default_factory=list)
+    # The surface shapes
+    surfaces: list = field(default_factory=list)
     lights: list = field(default_factory=list)
     version: int = 1
     # Set when the shot is one of a recording's: the recording's id, the shot's place in it,
@@ -546,8 +575,15 @@ def _positive_number(entry: dict, key: str, label: str) -> float:
     return float(value)
 
 
+TEXTURE_LAYOUT_COLOR_ALPHA = "color_alpha"
+# The layouts the add-on reads. A texture without the key is an opaque colour movie.
+TEXTURE_LAYOUTS = ("", TEXTURE_LAYOUT_COLOR_ALPHA)
+
+
 def load_textures(folder: Path, block, shared: Path | None = None) -> list:
-    """The texture movies shot.json's textures block names. A movie's file is not required to exist."""
+    """The texture movies shot.json's textures block names. A movie's file is not required to
+    exist. A texture of a layout the add-on does not read is listed all the same, so the
+    shapes that show it can be told from the ones naming a texture the shot does not list."""
     if not isinstance(block, list):
         raise ShotError(f"{MANIFEST_NAME} 'textures' is not a list.")
     textures = []
@@ -558,6 +594,9 @@ def load_textures(folder: Path, block, shared: Path | None = None) -> list:
         name = _name_of(entry, label)
         if any(texture.name == name for texture in textures):
             raise ShotError(f"{MANIFEST_NAME} names the texture '{name}' more than once.")
+        layout = entry.get("layout", "")
+        if not isinstance(layout, str) or ("layout" in entry and not layout):
+            raise ShotError(f"{label} has no valid 'layout'.")
         textures.append(
             ShotTexture(
                 name=name,
@@ -565,24 +604,37 @@ def load_textures(folder: Path, block, shared: Path | None = None) -> list:
                 width=_positive_int(entry, "width", label),
                 height=_positive_int(entry, "height", label),
                 frame_count=_non_negative_int(entry, "frame_count", label),
+                layout=layout,
             )
         )
     return textures
 
 
-SHAPE_KINDS = ("quad",)
+SHAPE_KIND_QUAD = "quad"
+SHAPE_KIND_SURFACE = "surface"
+SHAPE_KINDS = (SHAPE_KIND_QUAD, SHAPE_KIND_SURFACE)
 
 
-def load_shapes(block, textures: list, warnings: list) -> list:
-    """The shapes shot.json's shapes block names that the add-on builds.
+def _flag(entry: dict, key: str, default: bool, label: str) -> bool:
+    value = entry.get(key, default)
+    if not isinstance(value, bool):
+        raise ShotError(f"{label} '{key}' is not true or false.")
+    return value
 
-    A shape of a kind it does not build is skipped, and a shape naming a texture the shot
-    does not list keeps no picture. Each adds a line to warnings.
+
+def load_shapes(folder: Path, block, textures: list, warnings: list, shared: Path | None = None):
+    """(quads, surfaces): the shapes shot.json's shapes block names that the add-on builds.
+
+    A shape of a kind it does not build is skipped, and so is a surface with no mesh, which is
+    how the shot lists one that showed nothing when the shot began. A shape naming a texture
+    the shot does not list, or one of a layout the add-on does not read, keeps no picture.
+    Each adds a line to warnings. A surface's mesh file is not required to exist.
     """
     if not isinstance(block, list):
         raise ShotError(f"{MANIFEST_NAME} 'shapes' is not a list.")
-    texture_names = {texture.name for texture in textures}
-    shapes = []
+    layouts = {texture.name: texture.layout for texture in textures}
+    quads = []
+    surfaces = []
     for index, entry in enumerate(block):
         label = f"{MANIFEST_NAME} shape {index}"
         if not isinstance(entry, dict):
@@ -592,29 +644,53 @@ def load_shapes(block, textures: list, warnings: list) -> list:
         if kind not in SHAPE_KINDS:
             warnings.append(f"The shape '{name}' is skipped: its kind {kind!r} is not one this add-on builds.")
             continue
-        double_sided = entry.get("double_sided", False)
-        if not isinstance(double_sided, bool):
-            raise ShotError(f"{label} 'double_sided' is not true or false.")
+        # A surface draws both faces unless the shot says otherwise, as the live one does
+        double_sided = _flag(entry, "double_sided", kind == SHAPE_KIND_SURFACE, label)
         texture = _optional_string(entry, "texture", label)
-        if texture is not None and texture not in texture_names:
+        if texture is not None and texture not in layouts:
             warnings.append(
                 f"The shape '{name}' names the texture '{texture}', which the shot does not list, so it has no picture."
             )
             texture = None
-        shapes.append(
-            ShotShape(
-                name=name,
-                kind=kind,
-                width=_positive_number(entry, "width", label),
-                height=_positive_number(entry, "height", label),
-                double_sided=double_sided,
-                local_to_world=matrix_from_row_major(_require(entry, "transform", MANIFEST_NAME)),
-                material=_optional_string(entry, "material", label) or "",
-                sampler=_optional_string(entry, "sampler", label) or "",
-                texture=texture,
+        if texture is not None and layouts[texture] not in TEXTURE_LAYOUTS:
+            warnings.append(
+                f"The shape '{name}' names the texture '{texture}', whose layout {layouts[texture]!r} is not one "
+                "this add-on reads, so it has no picture."
             )
+            texture = None
+        common = dict(
+            name=name,
+            double_sided=double_sided,
+            local_to_world=matrix_from_row_major(_require(entry, "transform", MANIFEST_NAME)),
+            material=_optional_string(entry, "material", label) or "",
+            sampler=_optional_string(entry, "sampler", label) or "",
+            texture=texture,
         )
-    return shapes
+        if kind == SHAPE_KIND_SURFACE and "mesh" not in entry:
+            warnings.append(f"The shape '{name}' is skipped: the shot holds no mesh for it.")
+            continue
+        if kind == SHAPE_KIND_SURFACE:
+            alpha_cutoff = _non_negative_number(entry, "alpha_cutoff", label) if "alpha_cutoff" in entry else 0.5
+            if alpha_cutoff > 1.0:
+                raise ShotError(f"{label} has no valid 'alpha_cutoff'.")
+            surfaces.append(
+                ShotSurface(
+                    mesh_path=_path_in_folder(folder, entry.get("mesh", ""), MANIFEST_NAME, shared),
+                    alpha_cutoff=alpha_cutoff,
+                    casts_shadow=_flag(entry, "casts_shadow", True, label),
+                    **common,
+                )
+            )
+        else:
+            quads.append(
+                ShotShape(
+                    kind=kind,
+                    width=_positive_number(entry, "width", label),
+                    height=_positive_number(entry, "height", label),
+                    **common,
+                )
+            )
+    return quads, surfaces
 
 
 def _non_negative_number(entry: dict, key: str, label: str) -> float:
@@ -800,7 +876,7 @@ def load_shot(path) -> Shot:
         shot.textures = load_textures(folder, manifest["textures"], shared)
 
     if "shapes" in manifest:
-        shot.shapes = load_shapes(manifest["shapes"], shot.textures, shot.warnings)
+        shot.shapes, shot.surfaces = load_shapes(folder, manifest["shapes"], shot.textures, shot.warnings, shared)
 
     if "lights" in manifest:
         shot.lights = load_lights(folder, manifest["lights"], shot.warnings, shared)

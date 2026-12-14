@@ -89,6 +89,23 @@ def quad_corners(width, height):
     ]
 
 
+def srgb_to_linear(value):
+    """An sRGB encoded value from 0 to 1 as the linear value Blender reads it as."""
+    if value <= 0.04045:
+        return value / 12.92
+    return ((value + 0.055) / 1.055) ** 2.4
+
+
+def picture_u_range(width):
+    """The picture u of its first and last pixel centres, (0.5 / width, 1 - 0.5 / width).
+
+    A colour and alpha movie holds two pictures side by side, and a filtered read at a
+    picture's very edge would take half of its value from the other one. Kept within this
+    range, a read stays inside its own half.
+    """
+    return 0.5 / width, 1.0 - 0.5 / width
+
+
 # The lumens in one watt of radiant power at the eye's most sensitive wavelength. It turns a
 # fixture's lumens into the radiant watts Blender's light power is given in.
 LUMENS_PER_RADIANT_WATT = 683.0

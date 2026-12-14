@@ -1,15 +1,22 @@
 """Checks that need Blender. Run with:
 
-    blender --background --factory-startup --python tests/blender_checks.py [-- <shot folder or recording.json>]
+    blender --background --factory-startup --python tests/blender_checks.py [-- <shot folder or recording.json> [--surface-test-card [--frame=<plate frame>] [--blank=<shape name>]...]]
 
 With no argument the checks run on a synthetic shot, which also checks where the environment
 lands, and on a synthetic recording of two shots. With a shot folder they run on that shot's
 own camera and meshes. With a recording.json, or a folder that holds one, they import every
 shot of the recording and check each scene. Exits non-zero on a failure.
+
+--surface-test-card is for a take whose surfaces all show MikanXR's surface test sender, and
+renders each scene to read that picture and its shadow back (check_surface_test_card). It
+reads the middle plate frame, or the one --frame gives, counted from 0. Each --blank names a
+shape whose movie holds no picture on that frame, which must then show and shade nothing.
 """
 
 import dataclasses
+import json
 import math
+import struct
 import re
 import shutil
 import sys
@@ -29,7 +36,9 @@ sys.path.insert(0, str(REPO_ROOT / "tests"))
 import synthetic_shot  # noqa: E402
 from mikanxr_blender import build_scene, convert, operators  # noqa: E402
 from mikanxr_blender.shot import (  # noqa: E402
+    MANIFEST_NAME,
     RECORDING_MANIFEST_NAME,
+    TEXTURE_LAYOUT_COLOR_ALPHA,
     ShotAudio,
     avatar_records_by_frame,
     first_frame_showing,
@@ -45,6 +54,12 @@ AVATAR_TOLERANCE = 1.0e-4
 # it from a location, a rotation and a scale, so each component is a few float steps of
 # 1.2e-7 off, which this is ten times.
 AIM_TOLERANCE = 2.0e-6
+
+
+def same_power(found, expected):
+    """Whether two light powers in watts agree to what a 32 bit float holds of them."""
+    # Blender stores a light's power as a 32 bit float, which above 1000 W steps by 1.2e-4
+    return abs(found - expected) <= 1.0e-7 + 1.0e-6 * abs(expected)
 failures = []
 
 
@@ -54,12 +69,6 @@ def check(condition, message):
         print(f"FAIL {message}")
 
 
-
-
-def same_power(found, expected):
-    """Whether two light powers in watts agree to what a 32 bit float holds of them."""
-    # Blender stores a light's power as a 32 bit float, which above 1000 W steps by 1.2e-4
-    return abs(found - expected) <= 1.0e-7 + 1.0e-6 * abs(expected)
 def evaluated_at(scene, number):
     """The scene's evaluated depsgraph on a frame. The scene need not be the context's."""
     with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
@@ -67,10 +76,12 @@ def evaluated_at(scene, number):
         return bpy.context.evaluated_depsgraph_get()
 
 
-def mesh_world_points(report, depsgraph=None):
-    """World positions of the imported mesh vertices, in Blender's world, thinned."""
+def mesh_world_points(report, depsgraph=None, with_surfaces=False):
+    """World positions of the imported mesh vertices, in Blender's world, thinned. With
+    surfaces, of the surfaces' vertices too, for a shot that has no mesh of its own."""
     points = []
-    for root in report.mesh_roots:
+    roots = report.mesh_roots + ([obj.parent for obj in report.surfaces] if with_surfaces else [])
+    for root in roots:
         for obj in root.children_recursive:
             if obj.type != "MESH":
                 continue
@@ -83,8 +94,8 @@ def mesh_world_points(report, depsgraph=None):
 
 
 def check_reprojection(scene, shot, report):
-    points = mesh_world_points(report, evaluated_at(scene, 1))
-    check(points, "the shot's meshes gave no vertices to project")
+    points = mesh_world_points(report, evaluated_at(scene, 1), with_surfaces=True)
+    check(points, "the shot's meshes and surfaces gave no vertices to project")
     width = shot.image_width
     height = shot.image_height
     count = shot.frame_count
@@ -345,11 +356,20 @@ def texture_color(frame_index, u, v):
     return TEXTURE_BOTTOM_COLOR
 
 
-def make_texture_movie(path, frame_count, rate):
-    """Writes an H.264 movie of the synthetic texture through Blender's own sequencer."""
+def color_alpha_color(frame_index, u, v):
+    """The synthetic colour and alpha movie's colour at a movie (u, v), v up from the bottom
+    row: the synthetic texture in its left half, and the surface's alpha as grey in its right."""
+    if u < 0.5:
+        return texture_color(frame_index, u * 2.0, v)
+    alpha = synthetic_shot.surface_alpha(u * 2.0 - 1.0)
+    return (alpha, alpha, alpha)
+
+
+def make_texture_movie(path, frame_count, rate, width=synthetic_shot.TEXTURE_WIDTH, color_at=texture_color):
+    """Writes an H.264 movie of a synthetic picture through Blender's own sequencer."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    width, height = synthetic_shot.TEXTURE_WIDTH, synthetic_shot.TEXTURE_HEIGHT
+    height = synthetic_shot.TEXTURE_HEIGHT
     frames_dir = path.parent / f"{path.stem}_frames"
     frames_dir.mkdir(exist_ok=True)
     names = []
@@ -358,7 +378,7 @@ def make_texture_movie(path, frame_count, rate):
         pixels = []
         for row in range(height):
             for column in range(width):
-                pixels.extend(texture_color(index, (column + 0.5) / width, (row + 0.5) / height) + (1.0,))
+                pixels.extend(color_at(index, (column + 0.5) / width, (row + 0.5) / height) + (1.0,))
         image.pixels = pixels
         name = f"frame_{index:04d}.png"
         image.filepath_raw = str(frames_dir / name)
@@ -392,10 +412,16 @@ def make_texture_movie(path, frame_count, rate):
 
 
 def write_texture_movies(folder, frame_count):
-    """The synthetic shot's first texture movie. The second stays missing."""
+    """The synthetic shot's first texture movie, and its colour and alpha movie, twice as wide.
+    The second texture's movie stays missing."""
+    rate = 1.0e6 / synthetic_shot.FRAME_PERIOD_US
     name, relative = synthetic_shot.TEXTURES[0]
-    make_texture_movie(Path(folder) / relative, frame_count, 1.0e6 / synthetic_shot.FRAME_PERIOD_US)
-    return {name}
+    make_texture_movie(Path(folder) / relative, frame_count, rate)
+    surface_name, surface_relative, _ = synthetic_shot.SURFACE_TEXTURES[0]
+    make_texture_movie(
+        Path(folder) / surface_relative, frame_count, rate, 2 * synthetic_shot.TEXTURE_WIDTH, color_alpha_color
+    )
+    return {name, surface_name}
 
 
 def material_picture(material):
@@ -559,6 +585,1026 @@ def check_shape_render(scene, shot, report, work_dir):
             other.hide_render = value
         render.resolution_percentage, render.use_compositing, render.film_transparent, scene.cycles.samples = saved
         scene.frame_set(1)
+
+
+def linked_node(socket):
+    """The node that feeds an input socket, or None."""
+    return socket.links[0].from_node if socket.links else None
+
+
+def surface_material_parts(material):
+    """What a surface's material is wired as, read back from its output: the emission, the
+    picture and alpha Image Textures, the Less Than that cuts, and whether the back is cut
+    for camera rays. A part that is not there is None."""
+    parts = dict(emission=None, picture=None, alpha=None, below=None, single_sided=False, clear=True)
+    output = next((n for n in material.node_tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    node = linked_node(output.inputs["Surface"]) if output is not None else None
+
+    def mixed_with_transparent(mix, factor_type):
+        factor = linked_node(mix.inputs[0])
+        shaders = [socket for socket in mix.inputs if socket.type == "SHADER"]
+        if factor is None or factor.type != factor_type:
+            return None
+        # The surface is the first shader and the transparent one the second, so a factor of 1 is clear
+        second = linked_node(shaders[1])
+        if second is None or second.type != "BSDF_TRANSPARENT":
+            parts["clear"] = False
+        return factor
+
+    if node is not None and node.type == "MIX_SHADER":
+        behind = mixed_with_transparent(node, "MATH")
+        if behind is not None and behind.operation == "MULTIPLY":
+            # The back face is cut for camera rays alone: Backfacing times Is Camera Ray
+            sources = {(link.from_node.type, link.from_socket.name) for socket in behind.inputs for link in socket.links}
+            parts["single_sided"] = sources == {("NEW_GEOMETRY", "Backfacing"), ("LIGHT_PATH", "Is Camera Ray")}
+            node = linked_node([socket for socket in node.inputs if socket.type == "SHADER"][0])
+    if node is not None and node.type == "MIX_SHADER":
+        below = mixed_with_transparent(node, "MATH")
+        if below is not None and below.operation == "LESS_THAN":
+            parts["below"] = below
+            alpha = linked_node(below.inputs[0])
+            parts["alpha"] = alpha if alpha is not None and alpha.type == "TEX_IMAGE" else None
+            node = linked_node([socket for socket in node.inputs if socket.type == "SHADER"][0])
+    if node is not None and node.type == "EMISSION":
+        parts["emission"] = node
+        picture = linked_node(node.inputs["Color"])
+        parts["picture"] = picture if picture is not None and picture.type == "TEX_IMAGE" else None
+    return parts
+
+
+def half_of_the_movie(picture, width):
+    """The offset of the half of a colour and alpha movie an Image Texture reads, 0.0 for the
+    left and 0.5 for the right, when its vector is the UV with u kept within the picture's
+    pixel centres, halved and offset. None for any other wiring."""
+    combine = linked_node(picture.inputs["Vector"])
+    if combine is None or combine.type != "COMBXYZ":
+        return None
+    scale = linked_node(combine.inputs["X"])
+    separate = linked_node(combine.inputs["Y"])
+    if scale is None or scale.type != "MATH" or scale.operation != "MULTIPLY_ADD" or separate is None or separate.type != "SEPXYZ":
+        return None
+    if combine.inputs["Y"].links[0].from_socket.name != "Y" or abs(scale.inputs[1].default_value - 0.5) > 1.0e-6:
+        return None
+    clamp = linked_node(scale.inputs[0])
+    if clamp is None or clamp.type != "CLAMP" or linked_node(clamp.inputs["Value"]) != separate:
+        return None
+    if clamp.inputs["Value"].links[0].from_socket.name != "X":
+        return None
+    low, high = convert.picture_u_range(width)
+    if abs(clamp.inputs["Min"].default_value - low) > 1.0e-6 or abs(clamp.inputs["Max"].default_value - high) > 1.0e-6:
+        return None
+    source = separate.inputs["Vector"].links
+    if not source or source[0].from_node.type != "TEX_COORD" or source[0].from_socket.name != "UV":
+        return None
+    return scale.inputs[2].default_value
+
+
+def check_movie_node(name, picture, texture):
+    """An Image Texture plays the texture's movie, read as sRGB, in time with the plate."""
+    image = picture.image
+    check(Path(bpy.path.abspath(image.filepath)).resolve() == texture.path, f"{name} shows another movie")
+    check(image.source == "MOVIE", f"{name}: the image is not a movie")
+    check(image.colorspace_settings.name == "sRGB", f"{name}: the movie is not read as sRGB")
+    user = picture.image_user
+    check(user.frame_start == build_scene.PLATE_FIRST_FRAME, f"{name}: the movie starts on frame {user.frame_start}")
+    check(user.frame_offset == 0 and not user.use_cyclic, f"{name}: the movie is offset or cycles")
+    check(user.frame_duration == image.frame_duration, f"{name}: the movie plays {user.frame_duration} of its {image.frame_duration} frames")
+    check(user.use_auto_refresh, f"{name}: the movie does not refresh with the frame")
+
+
+def check_surface_material(obj, surface, texture, material):
+    """A surface's material is an emission of the picture that only camera rays see, cut by a
+    Less Than of the alpha half against the linearised cutoff when the movie has one, and by
+    the back face when the surface is single sided. Returns the movie's image."""
+    name = obj.name
+    parts = surface_material_parts(material)
+    emission, picture = parts["emission"], parts["picture"]
+    check(picture is not None, f"{name}: the material is not an emission fed by an image texture")
+    if picture is None:
+        return None
+    strength = emission.inputs["Strength"].links
+    check(
+        strength and strength[0].from_node.type == "LIGHT_PATH" and strength[0].from_socket.name == "Is Camera Ray",
+        f"{name}: the emission's strength is not the light path's Is Camera Ray",
+    )
+    check(material.cycles.emission_sampling == "NONE", f"{name}: the emission is sampled as a light")
+    check(parts["clear"], f"{name}: a mix's second shader is not the transparent one")
+    check(parts["single_sided"] == (not surface.double_sided), f"{name}: the back face cut does not follow double sided")
+    check(material.use_backface_culling == (not surface.double_sided), f"{name}: backface culling does not follow double sided")
+    check_movie_node(name, picture, texture)
+
+    cut = texture.layout == TEXTURE_LAYOUT_COLOR_ALPHA
+    check((parts["below"] is not None) == cut, f"{name}: the material is cut or not against its texture's layout")
+    if cut and parts["below"] is not None:
+        alpha = parts["alpha"]
+        check(alpha is not None, f"{name}: the cut does not read an image texture")
+        threshold = parts["below"].inputs[1].default_value
+        wanted = convert.srgb_to_linear(surface.alpha_cutoff)
+        check(abs(threshold - wanted) < 1.0e-6, f"{name}: the cut is at {threshold:.5f}, not the linearised cutoff {wanted:.5f}")
+        check(half_of_the_movie(picture, texture.width) == 0.0, f"{name}: the colour is not read from the movie's left half")
+        if alpha is not None:
+            check(alpha.image is picture.image, f"{name}: the colour and the alpha come from two images")
+            check_movie_node(name, alpha, texture)
+            check(half_of_the_movie(alpha, texture.width) == 0.5, f"{name}: the alpha is not read from the movie's right half")
+            check(picture.image.size[0] == 2 * texture.width, f"{name}: the movie is {picture.image.size[0]} wide, not twice {texture.width}")
+    else:
+        source = picture.inputs["Vector"].links
+        check(source and source[0].from_node.type == "TEX_COORD" and source[0].from_socket.name == "UV", f"{name}: the picture is not read through the UVs")
+    return picture.image
+
+
+GLB_COMPONENTS = {"VEC2": 2, "VEC3": 3}
+
+
+def read_glb_mesh(path):
+    """(positions, uvs) of the first primitive of a GLB's first mesh, read here from the file's
+    own bytes: one (x, y, z) and one glTF (u, v) per vertex, both float."""
+    data = Path(path).read_bytes()
+    json_length = struct.unpack_from("<I", data, 12)[0]
+    document = json.loads(data[20 : 20 + json_length])
+    binary = data[20 + json_length + 8 :]
+    attributes = document["meshes"][0]["primitives"][0]["attributes"]
+
+    def values(name):
+        accessor = document["accessors"][attributes[name]]
+        view = document["bufferViews"][accessor["bufferView"]]
+        count = GLB_COMPONENTS[accessor["type"]]
+        start = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+        stride = view.get("byteStride", 4 * count)
+        return [struct.unpack_from(f"<{count}f", binary, start + index * stride) for index in range(accessor["count"])]
+
+    return values("POSITION"), values("TEXCOORD_0")
+
+
+def check_surface_meshes(scene, shot, report, built):
+    """Each surface's vertices stand where the shot's transform puts the vertices of its mesh
+    file, read here apart from the importer, and carry the file's UVs with v turned up."""
+    depsgraph = evaluated_at(scene, 1)
+    worst = 0.0
+    worst_uv = 0.0
+    for surface, obj in zip(built, report.surfaces):
+        positions, uvs = read_glb_mesh(surface.mesh_path)
+        transform = Matrix(surface.local_to_world)
+        matrix = obj.evaluated_get(depsgraph).matrix_world
+        mesh = obj.data
+        # The shot's value of each vertex, through the conversion the mesh checks use
+        expected = [Vector(convert.point_to_blender(tuple(transform @ Vector(position)))) for position in positions]
+        found = [matrix @ vertex.co for vertex in mesh.vertices]
+        check(len(found) == len(expected), f"{obj.name} has {len(found)} vertices, and its file {len(expected)}")
+        if not found:
+            continue
+        nearest = {}
+        for index, point in enumerate(expected):
+            distances = [(point - other).length for other in found]
+            worst = max(worst, min(distances))
+            nearest[distances.index(min(distances))] = index
+        check(len(nearest) == len(expected), f"{obj.name}: two of the file's vertices land on one imported vertex")
+        # The importer turns glTF's v, down from the top, into Blender's, up from the bottom
+        uv_layer = mesh.uv_layers.active
+        check(uv_layer is not None, f"{obj.name} has no UVs")
+        if uv_layer is not None:
+            for loop in mesh.loops:
+                u, v = uvs[nearest.get(loop.vertex_index, 0)]
+                worst_uv = max(worst_uv, (Vector(uv_layer.data[loop.index].uv) - Vector((u, 1.0 - v))).length)
+    print(f"surface placement {scene.name}: {len(report.surfaces)} meshes, worst vertex {worst:.2e} m, worst UV {worst_uv:.2e}")
+    check(worst < 1.0e-5, f"{scene.name}: a surface vertex is {worst:.2e} m off the shot's value")
+    check(worst_uv < 1.0e-5, f"{scene.name}: a surface UV is {worst_uv:.2e} off its file's")
+
+
+def check_surfaces_against_the_manifest(shot, report, built):
+    """Every surface the manifest lists is built, or skipped with a warning that says why: it
+    has no mesh, or its mesh file is missing."""
+    manifest = json.loads((shot.folder / MANIFEST_NAME).read_text(encoding="utf-8"))
+    listed = [entry for entry in manifest.get("shapes", []) if isinstance(entry, dict) and entry.get("kind") == "surface"]
+    names = {surface.name for surface in built}
+    skipped = 0
+    for entry in listed:
+        name = entry.get("name")
+        if name in names:
+            continue
+        skipped += 1
+        warnings = [w for w in report.warnings if f"'{name}' is skipped" in w]
+        check(warnings, f"the surface '{name}' is neither built nor skipped with a warning")
+        if "mesh" not in entry:
+            check(any("no mesh" in w for w in warnings), f"the surface '{name}' has no mesh, and its warning does not say so")
+        else:
+            check(any("missing" in w for w in warnings), f"the surface '{name}' names a mesh file the shot does not hold, and its warning does not say so")
+        for warning in warnings:
+            print(f"surface skipped: {warning}")
+    check(len(listed) == len(built) + skipped, "the manifest lists one surface twice")
+    print(f"surfaces of {shot.folder.name}: {len(listed)} listed, {len(built)} built, {skipped} skipped with a warning")
+
+
+def check_surfaces(scene, shot, report, quad_materials):
+    """Each surface whose mesh the shot holds is a mesh named after it, under an empty placed
+    as the shot's meshes are, seen by every ray when it casts a shadow and by the camera alone
+    when not, with a material that shows its picture cut out by its alpha, or a dark one
+    without a picture. Returns the images its materials and the quads' play."""
+    built = [surface for surface in shot.surfaces if surface.mesh_path.is_file()]
+    check(len(report.surfaces) == len(built), f"{scene.name}: expected {len(built)} surfaces, found {len(report.surfaces)}")
+    for warning in shot.warnings:
+        check(warning in report.warnings, f"{scene.name}: the loader's warning '{warning}' was not reported")
+    textures = {texture.name: texture for texture in shot.textures}
+    catchers = {obj for root in report.mesh_roots for obj in root.children_recursive}
+    images = {name: material_picture(material)[1].image for name, material in quad_materials.items()}
+    depsgraph = evaluated_at(scene, 1)
+    worst_root = 0.0
+
+    for surface, obj in zip(built, report.surfaces):
+        check(obj.type == "MESH" and scene.objects.get(obj.name) is obj, f"{scene.name}: {obj.name} is not a mesh of the scene")
+        check(obj.name.startswith(surface.name), f"the surface '{surface.name}' is named '{obj.name}'")
+        check(any(c.name.startswith(build_scene.COLLECTION_NAME) for c in obj.users_collection), f"{obj.name} is not in the shot's collection")
+        check(not obj.is_shadow_catcher and obj not in catchers, f"{obj.name} is a shadow catcher or among the shot's meshes")
+        seen = [getattr(obj, ray) for ray in build_scene.SHAPE_HIDDEN_FROM_RAYS]
+        check(obj.visible_camera and not obj.hide_render, f"{obj.name} is not seen by the camera")
+        if surface.casts_shadow:
+            check(all(seen), f"{obj.name} casts a shadow and is hidden from some rays")
+        else:
+            check(not any(seen), f"{obj.name} casts no shadow and is seen by more than the camera")
+
+        # The empty that places it holds the shot's transform as a mesh's does
+        root = obj.parent
+        check(root is not None and root.type == "EMPTY" and root.name.startswith(f"{surface.name} Root"), f"{obj.name} is not under its placing empty")
+        if root is not None:
+            found = root.evaluated_get(depsgraph).matrix_world
+            wanted = Matrix(convert.mesh_matrix_to_blender(surface.local_to_world))
+            worst_root = max(worst_root, max(abs(found[r][c] - wanted[r][c]) for r in range(4) for c in range(4)))
+
+        check(len(obj.data.materials) == 1, f"{obj.name} has {len(obj.data.materials)} materials")
+        material = obj.data.materials[0] if obj.data.materials else None
+        if material is None:
+            continue
+        texture = textures.get(surface.texture) if surface.texture is not None else None
+        if texture is not None and texture.path.is_file():
+            check(material.name.startswith(surface.name), f"{obj.name}: the material is named '{material.name}'")
+            image = check_surface_material(obj, surface, texture, material)
+            if image is not None:
+                # One image per texture in a scene, whichever shapes show it
+                check(images.setdefault(texture.name, image) is image, f"{obj.name} plays an image of its own of the texture '{texture.name}'")
+            if texture.layout != TEXTURE_LAYOUT_COLOR_ALPHA:
+                check(any(f"'{surface.name}'" in info and "has no alpha" in info for info in report.infos), f"{obj.name}: no info says its picture is not cut")
+            print(f"surface {obj.name}: plays {texture.name}, cutoff {surface.alpha_cutoff}, casts shadow {surface.casts_shadow}, double sided {surface.double_sided}")
+        else:
+            check(material.name.startswith(build_scene.NO_PICTURE_MATERIAL_NAME), f"{obj.name} has a picture it should not")
+            if texture is None:
+                check(any(f"'{surface.name}' has no picture" in info for info in report.infos), f"{obj.name}: no info says it has no picture")
+            else:
+                check(any(f"'{surface.name}' is dark" in w and "missing" in w for w in report.warnings), f"{obj.name}: no warning says its movie is missing")
+
+    print(f"surfaces {scene.name}: {len(report.surfaces)} meshes, worst placing matrix entry {worst_root:.2e}")
+    check(worst_root < 1.0e-5, f"{scene.name}: a surface's placing empty is {worst_root:.2e} off its transform")
+    if len(report.surfaces) == len(built):
+        check_surface_meshes(scene, shot, report, built)
+    check_surfaces_against_the_manifest(shot, report, built)
+    return set(images.values())
+
+
+def check_synthetic_surfaces(scene, shot, report):
+    """The synthetic shot's surfaces are the cases the check is meant to see, and each mesh's
+    vertices stand where the shot's transform puts the strip's, with the picture's UVs."""
+    wanted = ["SHP_Character", "SHP_Poster", "SHP_Ghost", "SHP_Mannequin", "SHP_Hologram"]
+    check([obj.name.split(" (")[0] for obj in report.surfaces] == wanted, f"{scene.name}: the synthetic surfaces are not all made, in order")
+    check(any("'SHP_Hologram' names the texture" in w and "layout" in w for w in report.warnings), "the surface whose texture has an unknown layout gave no warning")
+    hologram = report.surfaces[wanted.index("SHP_Hologram")] if len(report.surfaces) == len(wanted) else None
+    check(
+        hologram is not None and hologram.data.materials[0].name.startswith(build_scene.NO_PICTURE_MATERIAL_NAME),
+        "the surface whose texture has an unknown layout is not dark",
+    )
+    absent = synthetic_shot.SURFACE_WITHOUT_MESH_FILE
+    check(any(f"'{absent}' is skipped" in w and "missing" in w for w in report.warnings), "the surface whose mesh file is missing gave no warning")
+    check(not any(obj.name.startswith(absent) for obj in scene.objects), "the surface whose mesh file is missing left an object in the scene")
+    check(any("'SHP_Cloud' is skipped" in w for w in report.warnings), "the shape of an unknown kind beside the surfaces gave no warning")
+
+    # The strip is the mesh the generator wrote, bent, and the picture faces the surface's +Z
+    depsgraph = evaluated_at(scene, 1)
+    strip = synthetic_shot.surface_vertices()
+    for surface, obj in zip([s for s in shot.surfaces if s.mesh_path.is_file()], report.surfaces):
+        positions, uvs = read_glb_mesh(surface.mesh_path)
+        check(len(positions) == len(strip), f"{obj.name}: the file holds {len(positions)} vertices, not the strip's {len(strip)}")
+        for (position, uv), found_position, found_uv in zip(strip, positions, uvs):
+            check((Vector(position) - Vector(found_position)).length < 1.0e-6 and (Vector(uv) - Vector(found_uv)).length < 1.0e-6, f"{obj.name}: the file's mesh is not the strip")
+        mesh = obj.data
+        check(len(mesh.polygons) == 2 * (len(synthetic_shot.SURFACE_ROWS) - 1), f"{obj.name} does not have the strip's triangles")
+        transform = Matrix(surface.local_to_world)
+        matrix = obj.evaluated_get(depsgraph).matrix_world
+        facing = Vector(convert.direction_to_blender(tuple(transform.to_3x3() @ Vector((0.0, 0.0, 1.0)))))
+        normal = (matrix.to_3x3() @ mesh.polygons[0].normal).normalized()
+        check(normal.dot(facing) > 0.9, f"{obj.name}: its first face looks along {tuple(round(c, 3) for c in normal)}, not the surface's +Z")
+
+
+# The picture (u, v down from the top) the surface render is read at: where the alpha is
+# nothing, whole (above and below the picture's middle), half, and nothing again
+SURFACE_PROBE_CUT = (0.2, 0.75)
+SURFACE_PROBE_OPAQUE_TOP = (0.45, 0.25)
+SURFACE_PROBE_OPAQUE_BOTTOM = (0.45, 0.75)
+SURFACE_PROBE_HALF = (0.675, 0.75)
+SURFACE_PROBE_CUT_RIGHT = (0.83, 0.25)
+# The catcher plane's place behind the surface, on the surface's local Z
+SURFACE_CATCHER_Z = -0.5
+
+
+def check_surface_render(shot, work_dir):
+    """Renders the cut out surface alone before a shadow catcher under one sun, and reads the
+    picture and the shadow back.
+
+    Everything is laid out in the surface's own space: the camera looks down the surface's -Z
+    from in front, the catcher is the plane at SURFACE_CATCHER_Z behind it, and the sun shines
+    along (1, 0, -1), so the shadow of a point lands on the catcher beside the surface, at
+    (x + z - SURFACE_CATCHER_Z, y), where the camera sees it. The film is transparent and the
+    world black, so a catcher pixel's alpha is its shadow and nothing else.
+    """
+    surface = shot.surfaces[0]
+    check(surface.texture is not None and surface.casts_shadow and surface.double_sided, "the first synthetic surface is not the cut out one")
+    place = Matrix(convert.shape_matrix_to_blender(surface.local_to_world))
+
+    scene = bpy.data.scenes.new("surface check")
+    # A render of a scene that is not the window's does not follow the frame the scene is set
+    # to, and the check reads the movie's second frame
+    window = bpy.context.window
+    shown = window.scene
+    window.scene = scene
+    render = scene.render
+    render.engine = "CYCLES"
+    render.film_transparent = True
+    render.use_compositing = False
+    render.resolution_x, render.resolution_y, render.resolution_percentage = 160, 120, 100
+    scene.cycles.samples = 16
+    scene.cycles.use_denoising = False
+    scene.view_settings.view_transform = "Standard"
+    render.image_settings.file_format = "OPEN_EXR"
+    scene.world = None
+    collection = bpy.data.collections.new("surface check")
+    scene.collection.children.link(collection)
+
+    camera_data = bpy.data.cameras.new("surface check")
+    camera_data.type = "ORTHO"
+    camera_data.ortho_scale = 1.6
+    camera = bpy.data.objects.new("surface check camera", camera_data)
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    in_front = place @ Matrix.Translation((0.25, 0.0, 2.0))
+    behind = place @ Matrix.Translation((0.0, 0.0, -2.0)) @ Matrix.Rotation(math.pi, 4, "Y")
+
+    sun_data = bpy.data.lights.new("surface check sun", "SUN")
+    sun_data.energy = 3.0
+    sun_data.angle = 0.0
+    sun = bpy.data.objects.new("surface check sun", sun_data)
+    scene.collection.objects.link(sun)
+    # A sun shines down its own -Z, which this turn sends along the surface's (1, 0, -1)
+    sun.matrix_world = place @ Matrix.Rotation(math.radians(-45.0), 4, "Y")
+
+    catcher_mesh = bpy.data.meshes.new("surface check catcher")
+    z = SURFACE_CATCHER_Z
+    catcher_mesh.from_pydata([(-3.0, -3.0, z), (3.0, -3.0, z), (3.0, 3.0, z), (-3.0, 3.0, z)], [], [(0, 1, 2, 3)])
+    catcher_mesh.materials.append(build_scene._catcher_material())
+    catcher = bpy.data.objects.new("surface check catcher", catcher_mesh)
+    scene.collection.objects.link(catcher)
+    catcher.matrix_world = place
+    catcher.is_shadow_catcher = True
+
+    # (name, what the surface is built with)
+    variants = [
+        ("cutoff 0.25", dict()),
+        ("cutoff 0.75", dict(alpha_cutoff=0.75)),
+        ("cutoff 0", dict(alpha_cutoff=0.0)),
+        ("no shadow", dict(casts_shadow=False)),
+        ("single sided", dict(double_sided=False)),
+    ]
+    built = [dataclasses.replace(surface, name=f"surface check {name}", **members) for name, members in variants]
+    report = build_scene.ImportReport()
+    build_scene.add_surfaces(bpy.context, collection, dataclasses.replace(shot, surfaces=built), 0, report)
+    check(len(report.surfaces) == len(variants), "the surface check's variants were not all built")
+    objects = dict(zip((name for name, _ in variants), report.surfaces))
+    played = {surface_material_parts(obj.data.materials[0])["picture"].image for obj in objects.values()}
+    check(len(played) == 1, "the surfaces of one call do not share the movie's image")
+
+    def read(pixels, width, height, local):
+        """The mean rgba of the 3 by 3 pixels that show a point of the surface's space."""
+        view = world_to_camera_view(scene, camera, place @ Vector(local))
+        column, row = int(view.x * width), int(view.y * height)
+        total = [0.0, 0.0, 0.0, 0.0]
+        for y in range(row - 1, row + 2):
+            for x in range(column - 1, column + 2):
+                offset = 4 * (y * width + x)
+                for channel in range(4):
+                    total[channel] += pixels[offset + channel] / 9.0
+        return total
+
+    def shadow_of(local):
+        x, y, z = local
+        return (x + z - SURFACE_CATCHER_Z, y, SURFACE_CATCHER_Z)
+
+    def shoot(name, frame_index=0, from_behind=False):
+        """Renders one variant alone. Returns a reader of the picture at a probe, and of its shadow."""
+        for obj in objects.values():
+            obj.hide_render = obj is not objects[name]
+        catcher.hide_render = from_behind
+        camera.matrix_world = behind if from_behind else in_front
+        scene.frame_set(build_scene.PLATE_FIRST_FRAME + frame_index)
+        bpy.context.view_layer.update()
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "surface.exr")
+
+        def seen(probe):
+            return read(pixels, width, height, synthetic_shot.surface_point(*probe))
+
+        def shadow(probe):
+            return read(pixels, width, height, shadow_of(synthetic_shot.surface_point(*probe)))[3]
+
+        return seen, shadow
+
+    def expect_picture(label, rgba, frame_index, probe):
+        expected = texture_color(frame_index, probe[0], 1.0 - probe[1])
+        print(f"surface render, {label} at uv {probe}: rgba {tuple(round(c, 3) for c in rgba)}, expected {expected}")
+        check(rgba[3] > 0.98, f"surface render, {label}: the surface is not opaque at uv {probe}")
+        check(max(abs(a - b) for a, b in zip(rgba[:3], expected)) < 0.15, f"surface render, {label}: uv {probe} shows {tuple(round(c, 3) for c in rgba[:3])}, not {expected}")
+
+    def expect_clear(label, rgba, probe):
+        print(f"surface render, {label} at uv {probe}: rgba {tuple(round(c, 3) for c in rgba)}, expected nothing")
+        check(rgba[3] < 0.02 and max(rgba[:3]) < 0.02, f"surface render, {label}: the background does not show at uv {probe}")
+
+    def expect_shadow(label, alpha, probe, cast):
+        print(f"surface render, {label}: the catcher's alpha under uv {probe} is {alpha:.3f}, expected {'a shadow' if cast else 'none'}")
+        check(alpha > 0.9 if cast else alpha < 0.02, f"surface render, {label}: the catcher under uv {probe} has alpha {alpha:.3f}")
+
+    opaque = (SURFACE_PROBE_OPAQUE_TOP, SURFACE_PROBE_OPAQUE_BOTTOM)
+    cut = (SURFACE_PROBE_CUT, SURFACE_PROBE_CUT_RIGHT)
+    try:
+        # A cutoff under the band's alpha: the band is there and casts a shadow. The movie's
+        # second frame is on the scene's second.
+        for frame_index in (0, 1):
+            label = f"cutoff 0.25, frame {build_scene.PLATE_FIRST_FRAME + frame_index}"
+            seen, shadow = shoot("cutoff 0.25", frame_index)
+            for probe in opaque + (SURFACE_PROBE_HALF,):
+                expect_picture(label, seen(probe), frame_index, probe)
+                expect_shadow(label, shadow(probe), probe, True)
+            for probe in cut:
+                expect_clear(label, seen(probe), probe)
+                expect_shadow(label, shadow(probe), probe, False)
+
+        # A cutoff over the band's alpha: the band is gone, and so is its shadow
+        seen, shadow = shoot("cutoff 0.75")
+        for probe in opaque:
+            expect_picture("cutoff 0.75", seen(probe), 0, probe)
+            expect_shadow("cutoff 0.75", shadow(probe), probe, True)
+        for probe in cut + (SURFACE_PROBE_HALF,):
+            expect_clear("cutoff 0.75", seen(probe), probe)
+            expect_shadow("cutoff 0.75", shadow(probe), probe, False)
+
+        # A cutoff of 0 cuts nothing: the colour shows where the alpha is 0, and shadows too
+        seen, shadow = shoot("cutoff 0")
+        for probe in opaque + cut + (SURFACE_PROBE_HALF,):
+            expect_picture("cutoff 0", seen(probe), 0, probe)
+            expect_shadow("cutoff 0", shadow(probe), probe, True)
+
+        # A surface that casts no shadow shows the same picture and leaves the catcher alone
+        seen, shadow = shoot("no shadow")
+        for probe in opaque + (SURFACE_PROBE_HALF,):
+            expect_picture("no shadow", seen(probe), 0, probe)
+            expect_shadow("no shadow", shadow(probe), probe, False)
+        expect_clear("no shadow", seen(SURFACE_PROBE_CUT), SURFACE_PROBE_CUT)
+
+        # From behind, a double sided surface shows its picture and a single sided one nothing
+        seen, _ = shoot("cutoff 0.25", from_behind=True)
+        expect_picture("double sided from behind", seen(SURFACE_PROBE_OPAQUE_TOP), 0, SURFACE_PROBE_OPAQUE_TOP)
+        expect_clear("double sided from behind", seen(SURFACE_PROBE_CUT), SURFACE_PROBE_CUT)
+        seen, _ = shoot("single sided", from_behind=True)
+        expect_clear("single sided from behind", seen(SURFACE_PROBE_OPAQUE_TOP), SURFACE_PROBE_OPAQUE_TOP)
+        seen, shadow = shoot("single sided")
+        expect_picture("single sided from in front", seen(SURFACE_PROBE_OPAQUE_TOP), 0, SURFACE_PROBE_OPAQUE_TOP)
+        # The sun is in front too, so its shadow rays meet the surface from behind
+        expect_shadow("single sided from in front", shadow(SURFACE_PROBE_OPAQUE_TOP), SURFACE_PROBE_OPAQUE_TOP, True)
+
+        check_surface_gives_no_light(scene, place, objects["cutoff 0"], catcher, sun, read, work_dir)
+        check_surface_edge_columns(scene, collection, shot, surface, camera, in_front, objects, read, work_dir)
+    finally:
+        window.scene = shown
+        bpy.data.scenes.remove(scene)
+
+
+# The point of the plane behind the surface, in the surface's space, whose light is read: at
+# the surface's side, where the camera in front sees it past the surface's edge
+SURFACE_LIGHT_PROBE = (0.45, 0.0, SURFACE_CATCHER_Z)
+
+
+def check_surface_gives_no_light(scene, place, obj, plane, sun, read, work_dir):
+    """A surface lights nothing: under a uniform world alone, a white diffuse plane behind it
+    is as bright with the surface's picture as with the picture black.
+
+    The surface is the one that cuts nothing, so it hides the same of the world from the plane
+    in every render, and only what it emits can differ. A third render, of the same surface
+    emitting to every ray, must differ, or the point would not show a surface that gave light.
+    """
+    material = obj.data.materials[0]
+    parts = surface_material_parts(material)
+    emission = parts["emission"]
+    tree = material.node_tree
+    color_link = emission.inputs["Color"].links[0]
+    color_from = color_link.from_socket
+    strength_from = emission.inputs["Strength"].links[0].from_socket
+
+    world = bpy.data.worlds.new("surface check world")
+    world.use_nodes = True
+    background = next(node for node in world.node_tree.nodes if node.type == "BACKGROUND")
+    background.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    background.inputs["Strength"].default_value = 1.0
+    diffuse = bpy.data.materials.new("surface check diffuse")
+    shader = next(node for node in diffuse.node_tree.nodes if node.type == "BSDF_PRINCIPLED")
+    shader.inputs["Base Color"].default_value = (0.8, 0.8, 0.8, 1.0)
+    shader.inputs["Roughness"].default_value = 1.0
+    catcher_material = plane.data.materials[0]
+    samples = scene.cycles.samples
+
+    def shoot(label):
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "surface_light.exr")
+        rgb = read(pixels, width, height, SURFACE_LIGHT_PROBE)[:3]
+        print(f"surface render, no light: the plane beside the surface reads {tuple(round(c, 4) for c in rgb)} {label}")
+        return rgb
+
+    try:
+        for other in scene.objects:
+            if other.type == "MESH" and other is not plane:
+                other.hide_render = other is not obj
+        plane.hide_render = False
+        plane.is_shadow_catcher = False
+        plane.data.materials[0] = diffuse
+        sun.hide_render = True
+        scene.world = world
+        # The same seed in each render, so a surface that gives no light leaves the noise alone
+        scene.cycles.samples = 64
+        scene.frame_set(build_scene.PLATE_FIRST_FRAME)
+        bpy.context.view_layer.update()
+        bright = shoot("with the picture")
+        tree.links.remove(emission.inputs["Color"].links[0])
+        emission.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+        dark = shoot("with the picture black")
+        tree.links.new(color_from, emission.inputs["Color"])
+        tree.links.remove(emission.inputs["Strength"].links[0])
+        emission.inputs["Strength"].default_value = 1.0
+        lighting = shoot("with the picture lighting every ray")
+        worst = max(abs(a - b) for a, b in zip(bright, dark))
+        control = max(abs(a - b) for a, b in zip(lighting, dark))
+        check(min(dark) > 0.1, "surface render, no light: the world does not light the plane beside the surface")
+        check(worst < 1.0e-3, f"surface render, no light: the picture changes the plane beside the surface by {worst:.4f}")
+        check(control > 20.0 * max(worst, 1.0e-4), f"surface render, no light: a surface that lights every ray changes the plane by {control:.4f} only, so the point would not show one")
+    finally:
+        if not emission.inputs["Color"].links:
+            tree.links.new(color_from, emission.inputs["Color"])
+        if not emission.inputs["Strength"].links:
+            tree.links.new(strength_from, emission.inputs["Strength"])
+        plane.data.materials[0] = catcher_material
+        plane.is_shadow_catcher = True
+        sun.hide_render = False
+        scene.world = None
+        scene.cycles.samples = samples
+        bpy.data.worlds.remove(world)
+        bpy.data.materials.remove(diffuse)
+
+
+# How far inside the picture's edge its edge columns are read, in pixels of the picture
+SURFACE_EDGE_INSET = 0.1
+# The local half width and half height of the flat mesh that shows the whole picture
+SURFACE_EDGE_HALF_SIZE = (0.5, 0.3)
+
+
+def check_surface_edge_columns(scene, collection, shot, surface, camera, in_front, objects, read, work_dir):
+    """A mesh that spans the picture from u 0 to 1 reads its edge columns clean of the movie's
+    other half.
+
+    The movie holds the colour's last column against the alpha's first. Read without the
+    clamp to the picture's pixel centres, the colour at u 1 would take in the alpha's black,
+    and the alpha at u 0 the colour's last column. So a tenth of a pixel inside the right edge,
+    a surface that cuts nothing must show the last column's colour whole, and as far inside
+    the left edge, where the alpha is nothing, a surface with a low cutoff must show nothing.
+    """
+    half_x, half_y = SURFACE_EDGE_HALF_SIZE
+    path = Path(work_dir) / "surface_edges.glb"
+    synthetic_shot._write_glb(
+        path,
+        [(-half_x, -half_y, 0.0), (half_x, -half_y, 0.0), (-half_x, half_y, 0.0), (half_x, half_y, 0.0)],
+        [0, 1, 3, 0, 3, 2],
+        [(0.0, 1.0), (1.0, 1.0), (0.0, 0.0), (1.0, 0.0)],
+        name="edges",
+    )
+    # (name, cutoff): one that cuts nothing, and one that cuts all but a trace of alpha
+    variants = [("edge cutoff 0", 0.0), ("edge cutoff 0.1", 0.1)]
+    built = [
+        dataclasses.replace(surface, name=f"surface check {name}", mesh_path=path, alpha_cutoff=cutoff)
+        for name, cutoff in variants
+    ]
+    report = build_scene.ImportReport()
+    build_scene.add_surfaces(bpy.context, collection, dataclasses.replace(shot, surfaces=built), 0, report)
+    check(len(report.surfaces) == len(variants), "the edge check's surfaces were not both built")
+    if len(report.surfaces) != len(variants):
+        return
+    edges = dict(zip((name for name, _ in variants), report.surfaces))
+    texture = next(texture for texture in shot.textures if texture.name == surface.texture)
+    inset = SURFACE_EDGE_INSET / texture.width
+    ortho_scale = camera.data.ortho_scale
+    place = Matrix(convert.shape_matrix_to_blender(surface.local_to_world))
+    # The picture's upper half, where the synthetic picture's right edge is its top colour
+    y = 0.5 * half_y
+
+    def shoot(name, u):
+        for obj in scene.objects:
+            if obj.type == "MESH":
+                obj.hide_render = obj is not edges[name]
+        x = -half_x + 2.0 * half_x * u
+        # Close on the edge: a picture pixel is some forty render pixels wide
+        camera.data.ortho_scale = 4.0 * 2.0 * half_x / texture.width
+        camera.matrix_world = place @ Matrix.Translation((x, y, 2.0))
+        scene.frame_set(build_scene.PLATE_FIRST_FRAME)
+        bpy.context.view_layer.update()
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "surface_edges.exr")
+        rgba = read(pixels, width, height, (x, y, 0.0))
+        print(f"surface render, {name} at u {u:.5f}: rgba {tuple(round(c, 3) for c in rgba)}")
+        return rgba
+
+    try:
+        expected = texture_color(0, 1.0 - inset, 0.75)
+        rgba = shoot("edge cutoff 0", 1.0 - inset)
+        check(rgba[3] > 0.98, "surface render, last column: the surface that cuts nothing is not opaque")
+        check(
+            max(abs(a - b) for a, b in zip(rgba[:3], expected)) < 0.05,
+            f"surface render, last column: the colour is {tuple(round(c, 3) for c in rgba[:3])}, not {expected}, so the alpha half bleeds into it",
+        )
+        check(synthetic_shot.surface_alpha(inset) == 0.0, "the synthetic picture's alpha is not nothing at its first column")
+        rgba = shoot("edge cutoff 0.1", inset)
+        check(
+            rgba[3] < 0.02 and max(rgba[:3]) < 0.02,
+            f"surface render, first column: the surface shows {tuple(round(c, 3) for c in rgba)} where its alpha is nothing, so the colour half bleeds into the alpha",
+        )
+    finally:
+        camera.data.ortho_scale = ortho_scale
+        camera.matrix_world = in_front
+        for obj in objects.values():
+            obj.hide_render = False
+
+
+def check_surface_without_a_mesh_object(shot, work_dir):
+    """A surface whose glTF file holds no mesh is skipped with a warning, and nothing the file
+    brought in stays behind."""
+    path = Path(work_dir) / "surface_without_mesh.glb"
+    document = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "lens", "camera": 0}],
+        "cameras": [{"type": "perspective", "perspective": {"yfov": 0.8, "znear": 0.1}}],
+    }
+    text = json.dumps(document).encode("utf-8")
+    text += b" " * ((4 - len(text) % 4) % 4)
+    path.write_bytes(struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(text)) + struct.pack("<II", len(text), 0x4E4F534A) + text)
+
+    collection = bpy.data.collections.new("surface without mesh check")
+    bpy.context.scene.collection.children.link(collection)
+    kinds = ("objects", "meshes", "materials", "cameras")
+    before = {kind: set(getattr(bpy.data, kind)) for kind in kinds}
+    surface = dataclasses.replace(shot.surfaces[0], name="SHP_Lens", mesh_path=path)
+    report = build_scene.ImportReport()
+    build_scene.add_surfaces(bpy.context, collection, dataclasses.replace(shot, surfaces=[surface]), 0, report)
+    check(not report.surfaces, "a surface whose file holds no mesh was built")
+    check(any("'SHP_Lens' is skipped" in w and "holds no mesh" in w for w in report.warnings), "a surface whose file holds no mesh gave no warning")
+    for kind in kinds:
+        left = [datablock.name for datablock in getattr(bpy.data, kind) if datablock not in before[kind]]
+        check(not left, f"a surface whose file holds no mesh left the {kind} {left} behind")
+    bpy.data.collections.remove(collection)
+
+
+# MikanXR's surface test sender: eight bands of equal height down the picture, in the central
+# half of its width, with nothing at the sides. The top band is white at an alpha byte of 128,
+# and the rest are opaque.
+TEST_CARD_BANDS = [
+    (1.0, 1.0, 1.0),
+    (1.0, 0.0, 0.0),
+    (0.0, 1.0, 0.0),
+    (0.0, 0.0, 1.0),
+    (1.0, 1.0, 0.0),
+    (0.0, 1.0, 1.0),
+    (1.0, 0.0, 1.0),
+    (1.0, 1.0, 1.0),
+]
+TEST_CARD_TOP_ALPHA = 128.0 / 255.0
+# The picture u the bands lie between
+TEST_CARD_BANDS_U = (0.25, 0.75)
+# Where a band is read across the banded part a mesh shows, tried in order, and where a side
+# is read across the part of it a mesh shows, from the picture's edge inward
+TEST_CARD_BAND_FRACTIONS = (0.5, 0.3, 0.7, 0.2, 0.8)
+TEST_CARD_SIDE_FRACTION = 0.4
+# The pixels across the render of the floor from above
+FLOOR_RENDER_SIZE = 256
+
+
+def surface_point_at(obj, positions, uvs, u, v_down):
+    """The world point of a surface that shows the picture at (u, v), v down from the top,
+    taken from its mesh file's own vertices. The mesh must be a flat strip whose UVs run
+    with its local X and Y."""
+    low = min(range(len(uvs)), key=lambda index: (uvs[index][0], -uvs[index][1]))
+    high = max(range(len(uvs)), key=lambda index: (uvs[index][0], -uvs[index][1]))
+    (u0, v0), (u1, v1) = uvs[low], uvs[high]
+    a, b = Vector(positions[low]), Vector(positions[high])
+    local = Vector((a.x + (b.x - a.x) * (u - u0) / (u1 - u0), a.y + (b.y - a.y) * (v_down - v0) / (v1 - v0), a.z))
+    # The importer has moved the file's vertices into Blender's axes under the object
+    return obj.matrix_world @ Vector(convert.point_to_blender(tuple(local)))
+
+
+def picture_u_at(obj, positions, uvs, world):
+    """The picture u a world point of a flat surface shows, the inverse of surface_point_at."""
+    low = min(range(len(uvs)), key=lambda index: uvs[index][0])
+    high = max(range(len(uvs)), key=lambda index: uvs[index][0])
+    local = obj.matrix_world.inverted() @ world
+    return uvs[low][0] + (uvs[high][0] - uvs[low][0]) * (local.x - positions[low][0]) / (positions[high][0] - positions[low][0])
+
+
+def test_card_regions(uvs):
+    """What of the test card a mesh shows, from its file's UVs: the picture u its bands are
+    read at, the u its sides are read at, and the bands its v range holds the middle of."""
+    us = [uv[0] for uv in uvs]
+    vs = [uv[1] for uv in uvs]
+    low, high = max(min(us), TEST_CARD_BANDS_U[0]), min(max(us), TEST_CARD_BANDS_U[1])
+    band_us = [low + (high - low) * fraction for fraction in TEST_CARD_BAND_FRACTIONS] if high - low > 1.0e-3 else []
+    side_us = []
+    if TEST_CARD_BANDS_U[0] - min(us) > 1.0e-3:
+        side_us.append(min(us) + (min(max(us), TEST_CARD_BANDS_U[0]) - min(us)) * TEST_CARD_SIDE_FRACTION)
+    if max(us) - TEST_CARD_BANDS_U[1] > 1.0e-3:
+        side_us.append(max(us) - (max(us) - max(min(us), TEST_CARD_BANDS_U[1])) * TEST_CARD_SIDE_FRACTION)
+    bands = [band for band in range(len(TEST_CARD_BANDS)) if min(vs) < (band + 0.5) / len(TEST_CARD_BANDS) < max(vs)]
+    return band_us, side_us, bands
+
+
+def check_surface_test_card(scene, shot, report, work_dir, frame_index=None, blank=()):
+    """For a take whose surfaces show the surface test sender: renders the scene on one frame
+    through the shot's camera and reads each surface's bands back, then renders a shadow
+    catcher on the stage floor from above, under the first lit spot light alone, and reads
+    its shadow, with the shot's other lights hidden. When every spot light is dark on that
+    frame, a light of the check's own stands where the first one is. A shot with no spot
+    light has no shadow read, and the check says so.
+
+    frame_index is the plate frame to read, the middle one when None. blank names the shapes
+    whose movie holds no picture on that frame, a sender that had not started yet: such a
+    surface must show nothing anywhere and shade nothing.
+
+    The picture must show each band's colour between a quarter and three quarters of the
+    picture's width, top band first, so it is not upside down, with the top band kept or cut
+    as the live rule has it (alpha under the cutoff is cut, on the byte's own value), and
+    nothing at the sides. The floor must be in shadow under the bands and not under the sides.
+    Where the bands and the sides lie on a surface comes from its mesh file's UVs, so a mesh
+    cropped to a part of the picture is held to that part. The sender's picture is the same
+    mirrored, so a mesh of the whole picture cannot tell a mirrored one. A mesh cropped to one
+    side can: mirrored, its bands and its side change places.
+    """
+    surfaces = [(surface, obj) for surface, obj in zip([s for s in shot.surfaces if s.mesh_path.is_file()], report.surfaces)]
+    check(surfaces, f"{scene.name}: the take has no surface to read the test card from")
+    if not surfaces:
+        return
+    unknown = set(blank) - {surface.name for surface, _ in surfaces}
+    check(not unknown, f"{scene.name}: no built surface is named {sorted(unknown)}")
+    frame_index = shot.frame_count // 2 if frame_index is None else frame_index
+    check(0 <= frame_index < shot.frame_count, f"{scene.name}: the shot has no plate frame {frame_index}")
+    if not 0 <= frame_index < shot.frame_count:
+        return
+    window = bpy.context.window
+    shown = window.scene
+    window.scene = scene
+    render = scene.render
+    saved = (
+        render.resolution_x, render.resolution_y, render.resolution_percentage, render.pixel_aspect_x,
+        render.pixel_aspect_y, render.use_compositing, render.film_transparent, scene.cycles.samples, scene.camera,
+        scene.view_layers[0].cycles.use_pass_shadow_catcher,
+    )
+    # Only what the import made is in the picture
+    others = [obj for obj in scene.objects if not any(c.name.startswith(build_scene.COLLECTION_NAME) for c in obj.users_collection)]
+    hidden = {obj: (obj.hide_render, obj.hide_viewport) for obj in others}
+    for obj in others:
+        obj.hide_render = obj.hide_viewport = True
+    world = scene.world
+    render.use_compositing = False
+    render.film_transparent = True
+    scene.view_layers[0].cycles.use_pass_shadow_catcher = False
+    scene.cycles.samples = 32
+    scene.cycles.use_denoising = False
+    render.image_settings.media_type = "IMAGE"
+    render.image_settings.file_format = "OPEN_EXR"
+    made = []
+
+    def read(pixels, width, height, view):
+        column, row = int(view.x * width), int(view.y * height)
+        if not (1 <= column < width - 1 and 1 <= row < height - 1):
+            return None
+        total = [0.0, 0.0, 0.0, 0.0]
+        for y in range(row - 1, row + 2):
+            for x in range(column - 1, column + 2):
+                offset = 4 * (y * width + x)
+                for channel in range(4):
+                    total[channel] += pixels[offset + channel] / 9.0
+        return total
+
+    try:
+        number = frame_numbers(shot, report.plate_rate)[frame_index]
+        scene.frame_set(number)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        camera = scene.camera.evaluated_get(depsgraph)
+        eye = camera.matrix_world.translation
+        files = {obj: read_glb_mesh(surface.mesh_path) for surface, obj in surfaces}
+        regions = {obj: test_card_regions(files[obj][1]) for _, obj in surfaces}
+        shows = {obj: surface.name not in blank for surface, obj in surfaces}
+
+        def pixel_of(view, width, height):
+            """The pixel a view point is read at, counted from the picture's top left."""
+            return int(view.x * width), height - 1 - int(view.y * height)
+
+        def alone_in_view(obj, point, clear_behind):
+            """Whether the camera's ray to the point meets this surface first and, for a side,
+            nothing after it."""
+            direction = (point - eye).normalized()
+            hit, location, _, _, first, _ = scene.ray_cast(depsgraph, eye, direction)
+            if not hit or first.original is not obj:
+                return False
+            if not clear_behind:
+                return True
+            return not scene.ray_cast(depsgraph, location + direction * 1.0e-3, direction)[0]
+
+        # The picture, through the shot's camera
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "test_card.exr")
+        for surface, obj in surfaces:
+            positions, uvs = files[obj]
+            band_us, side_us, bands = regions[obj]
+            bands_read = 0
+            sides_read = 0
+            for band in bands:
+                color = TEST_CARD_BANDS[band]
+                v = (band + 0.5) / len(TEST_CARD_BANDS)
+                # The live rule cuts an alpha under the cutoff, on the byte's own value
+                kept = shows[obj] and (band > 0 or TEST_CARD_TOP_ALPHA >= surface.alpha_cutoff)
+                for u in band_us:
+                    point = surface_point_at(obj, positions, uvs, u, v)
+                    view = world_to_camera_view(scene, camera, point)
+                    rgba = read(pixels, width, height, view)
+                    if rgba is None or not alone_in_view(obj, point, clear_behind=not kept):
+                        continue
+                    bands_read += 1
+                    print(f"test card {obj.name} plate frame {frame_index}, band {band} at u {u:.3f}, pixel {pixel_of(view, width, height)}: rgba {tuple(round(c, 3) for c in rgba)}, expected {color if kept else 'nothing'}")
+                    if kept:
+                        check(rgba[3] > 0.98, f"test card {obj.name}: band {band} is not opaque")
+                        check(max(abs(a - b) for a, b in zip(rgba[:3], color)) < 0.15, f"test card {obj.name}: band {band} shows {tuple(round(c, 3) for c in rgba[:3])}, not {color}")
+                    else:
+                        check(rgba[3] < 0.02 and max(rgba[:3]) < 0.02, f"test card {obj.name}: band {band} shows {tuple(round(c, 3) for c in rgba)}, and should show nothing")
+                    break
+                for u in side_us:
+                    point = surface_point_at(obj, positions, uvs, u, v)
+                    view = world_to_camera_view(scene, camera, point)
+                    rgba = read(pixels, width, height, view)
+                    if rgba is None or not alone_in_view(obj, point, clear_behind=True):
+                        continue
+                    sides_read += 1
+                    print(f"test card {obj.name} plate frame {frame_index}, side of band {band} at u {u:.3f}, pixel {pixel_of(view, width, height)}: rgba {tuple(round(c, 3) for c in rgba)}, expected nothing")
+                    check(rgba[3] < 0.02 and max(rgba[:3]) < 0.02, f"test card {obj.name}: the side at u {u:.3f} of band {band} shows {tuple(round(c, 3) for c in rgba)}")
+            us = [uv[0] for uv in uvs]
+            print(
+                f"test card {obj.name}: mesh u {min(us):.3f} to {max(us):.3f}, {'no picture yet, ' if not shows[obj] else ''}"
+                f"{bands_read} bands and {sides_read} side points read, cutoff {surface.alpha_cutoff}, top band alpha {TEST_CARD_TOP_ALPHA:.4f}"
+            )
+            if not shows[obj]:
+                # A point of it is read only where nothing stands behind it, which may leave few
+                check(bands_read + sides_read > 0, f"test card {obj.name}: no point of it is in the camera's view with nothing behind")
+            elif band_us:
+                check(bands_read >= len(bands) - 1, f"test card {obj.name}: only {bands_read} of its {len(bands)} bands are in the camera's view")
+            if side_us and shows[obj]:
+                check(sides_read > 0, f"test card {obj.name}: no side point is in the camera's view")
+            check(band_us or side_us, f"test card {obj.name}: its mesh shows no part of the picture")
+
+        # The shadow, on a catcher on the stage floor, Blender's z = 0, seen from above
+        lit = [obj for obj in report.lights if obj.evaluated_get(depsgraph).data.energy > 0.0]
+        if not report.lights:
+            print(f"test card shadows {scene.name}: the shot has no spot light, so no shadow is read")
+            return
+        chosen = (lit or report.lights)[0]
+        source = chosen.matrix_world.translation.copy()
+        # The chosen light alone: the shot's others would light the floor under its shadow
+        for obj in report.lights:
+            if obj is not chosen:
+                hidden.setdefault(obj, (obj.hide_render, obj.hide_viewport))
+                obj.hide_render = True
+        if not lit:
+            # The take's lights are all dark on this frame, so the check's own light stands
+            # where the first one is
+            lamp_data = bpy.data.lights.new("test card lamp", "POINT")
+            lamp_data.energy = 1000.0
+            lamp_data.shadow_soft_size = 0.0
+            lamp = bpy.data.objects.new("test card lamp", lamp_data)
+            scene.collection.objects.link(lamp)
+            lamp.location = source
+            made.append(lamp)
+            print(f"test card shadows {scene.name}: no spot light is lit on plate frame {frame_index}, so the check's own light stands at {report.lights[0].name}")
+
+        def under_a_band(landing):
+            """Whether the light's way to a floor point goes through the banded half of a surface."""
+            direction = (source - landing).normalized()
+            start = landing + direction * 1.0e-3
+            for _ in range(8):
+                hit, location, _, _, first, _ = scene.ray_cast(depsgraph, start, direction)
+                if not hit or (location - landing).length > (source - landing).length:
+                    return False
+                found = first.original
+                if shows.get(found) and TEST_CARD_BANDS_U[0] <= picture_u_at(found, *files[found], location) <= TEST_CARD_BANDS_U[1]:
+                    return True
+                start = location + direction * 1.0e-3
+            return False
+
+        probes = []
+        for surface, obj in surfaces:
+            positions, uvs = files[obj]
+            band_us, side_us, bands = regions[obj]
+            for band in set(bands) & {1, 4, 6}:
+                for u, opaque in [(u, shows[obj]) for u in band_us[:1]] + [(side, False) for side in side_us]:
+                    point = surface_point_at(obj, positions, uvs, u, (band + 0.5) / len(TEST_CARD_BANDS))
+                    if source.z - point.z <= 1.0e-3:
+                        continue
+                    landing = source + (point - source) * (source.z / (source.z - point.z))
+                    probes.append((obj, band, u, opaque, landing))
+        check(probes, f"{scene.name}: the light is under the surfaces, so no shadow lands on the floor")
+        if not probes:
+            return
+        reach = max(max(abs(landing.x), abs(landing.y)) for *_, landing in probes) + 1.0
+        # A side's floor point in the shadow of another surface's bands says nothing, and
+        # neither does one whose 3 by 3 pixels reach into it
+        pixel = 2.0 * reach / FLOOR_RENDER_SIZE
+        around = [Vector((x * 2.0 * pixel, y * 2.0 * pixel, 0.0)) for x in (-1, 0, 1) for y in (-1, 0, 1)]
+        probes = [
+            probe for probe in probes if probe[3] or not any(under_a_band(probe[4] + offset) for offset in around)
+        ]
+        floor_mesh = bpy.data.meshes.new("test card floor")
+        size = reach + 2.0
+        floor_mesh.from_pydata([(-size, -size, 0.0), (size, -size, 0.0), (size, size, 0.0), (-size, size, 0.0)], [], [(0, 1, 2, 3)])
+        floor_mesh.materials.append(build_scene._catcher_material())
+        floor = bpy.data.objects.new("test card floor", floor_mesh)
+        scene.collection.objects.link(floor)
+        floor.is_shadow_catcher = True
+        above_data = bpy.data.cameras.new("test card above")
+        above_data.type = "ORTHO"
+        above_data.ortho_scale = 2.0 * reach
+        above = bpy.data.objects.new("test card above", above_data)
+        scene.collection.objects.link(above)
+        above.location = (0.0, 0.0, source.z + 10.0)
+        made.extend([floor, above])
+        scene.camera = above
+        # The light alone, so the shadow is its own: the world's light would soften it, and
+        # spread the bands' shadow under the sides
+        scene.world = None
+        render.resolution_x = render.resolution_y = FLOOR_RENDER_SIZE
+        render.resolution_percentage = 100
+        render.pixel_aspect_x = render.pixel_aspect_y = 1.0
+        bpy.context.view_layer.update()
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "test_card_floor.exr")
+        shadows = {True: [], False: []}
+        for obj, band, u, opaque, landing in probes:
+            alpha = read(pixels, width, height, world_to_camera_view(scene, above, landing))[3]
+            shadows[opaque].append(alpha)
+            print(f"test card {obj.name}: the floor's alpha under band {band} at u {u:.3f} is {alpha:.3f}, expected {'a shadow' if opaque else 'none'}")
+        check(shadows[True], f"{scene.name}: no band's shadow lands on the floor")
+        check(shadows[False], f"{scene.name}: no floor point that should be lit is clear of the bands' shadows")
+        if not (shadows[True] and shadows[False]):
+            return
+        check(min(shadows[True]) > 0.9, f"{scene.name}: the floor under a band has alpha {min(shadows[True]):.3f}")
+        check(max(shadows[False]) < 0.05, f"{scene.name}: the floor under a side or a surface with no picture has alpha {max(shadows[False]):.3f}")
+        print(
+            f"test card shadows {scene.name} plate frame {frame_index}: under the bands {min(shadows[True]):.3f} to {max(shadows[True]):.3f}, "
+            f"under the sides and the surfaces with no picture {min(shadows[False]):.3f} to {max(shadows[False]):.3f}"
+        )
+    finally:
+        for obj in made:
+            data = obj.data
+            bpy.data.objects.remove(obj)
+            bpy.data.batch_remove([data])
+        for obj, (hide_render, hide_viewport) in hidden.items():
+            obj.hide_render, obj.hide_viewport = hide_render, hide_viewport
+        (
+            render.resolution_x, render.resolution_y, render.resolution_percentage, render.pixel_aspect_x,
+            render.pixel_aspect_y, render.use_compositing, render.film_transparent, scene.cycles.samples, scene.camera,
+            scene.view_layers[0].cycles.use_pass_shadow_catcher,
+        ) = saved
+        scene.world = world
+        scene.frame_set(1)
+        window.scene = shown
+
+
+def check_quad_of_a_color_alpha_movie(scene, shot):
+    """A quad that shows a colour and alpha movie reads the colour half alone, uncut."""
+    texture = next(texture for texture in shot.textures if texture.layout == TEXTURE_LAYOUT_COLOR_ALPHA)
+    collection = bpy.data.collections.new("colour half check")
+    scene.collection.children.link(collection)
+    quad = dataclasses.replace(shot.shapes[0], name="colour half check", texture=texture.name)
+    report = build_scene.ImportReport()
+    build_scene.add_shapes(collection, dataclasses.replace(shot, shapes=[quad]), 0, report)
+    material = report.shapes[0].data.materials[0]
+    emission, picture = material_picture(material)
+    check(picture is not None, "a quad of a colour and alpha movie is not an emission of an image texture")
+    if picture is not None:
+        check(half_of_the_movie(picture, texture.width) == 0.0, "a quad of a colour and alpha movie does not read the movie's left half")
+        check(not any(node.type == "BSDF_TRANSPARENT" for node in material.node_tree.nodes), "a quad of a colour and alpha movie is cut")
+    for obj in list(collection.objects):
+        bpy.data.objects.remove(obj)
+    bpy.data.materials.remove(material)
+    bpy.data.collections.remove(collection)
 
 
 def check_texture_frame_count_warnings(scene, shot):
@@ -1237,7 +2283,8 @@ def check_real_avatar_shading(shots, reports):
 
 def check_imported_shot(scene, shot, report):
     """What every import is checked for: the camera, the frame range, the reprojection, the
-    avatars, the sound strips, the lights and the shapes."""
+    avatars, the sound strips, the lights, the shapes and the surfaces. Returns the texture
+    movie images the scene's shapes and surfaces play."""
     check(report.scene is scene, f"the report of {shot.folder.name} names another scene")
     check(scene.camera is report.camera, f"{scene.name}: the scene camera is not the imported one")
     check(report.plate_rate > 0.0, f"{scene.name}: the report does not hold the rate the import keyed at")
@@ -1248,9 +2295,10 @@ def check_imported_shot(scene, shot, report):
     report_avatars(shot, report)
     check_sound_strips(scene, shot, report)
     check_lights(scene, shot, report)
-    if shot.shapes:
-        return check_shapes(scene, shot, report)
-    return {}
+    materials = check_shapes(scene, shot, report) if shot.shapes else {}
+    if shot.surfaces:
+        return check_surfaces(scene, shot, report, materials)
+    return {material_picture(material)[1].image for material in materials.values()}
 
 
 def print_report(report):
@@ -1278,6 +2326,8 @@ def check_recording_names(shots, reports):
         for obj in report.lights:
             named.extend([obj.data, obj.data.animation_data.action])
         named.extend(report.toon_materials)
+        for obj in report.surfaces:
+            named.extend([obj.parent, obj.data, obj.data.materials[0]])
         for datablock in named:
             check(
                 label in datablock.name and not re.search(r"\.\d{3}$", datablock.name),
@@ -1286,7 +2336,7 @@ def check_recording_names(shots, reports):
         print(f"recording scene {scene.name}: {len(scene.objects)} objects, frames {scene.frame_start} to {scene.frame_end}")
 
 
-def check_recording(path):
+def check_recording(path, test_card=False, work_dir=None, frame_index=None, blank=()):
     recording = load_recording(path)
     for warning in recording.warnings:
         print(f"warning: {warning}")
@@ -1297,19 +2347,22 @@ def check_recording(path):
     for shot, report in zip(shots, reports):
         print(f"shot {shot.folder.name}:")
         print_report(report)
-        materials = check_imported_shot(report.scene, shot, report)
-        for material in materials.values():
-            images.append(material_picture(material)[1].image)
+        images.extend(check_imported_shot(report.scene, shot, report))
     check(len(set(images)) == len(images), "two scenes share a texture movie's image, so they share its timing")
     check_recording_names(shots, reports)
     if bpy.context.window is not None and reports:
         check(bpy.context.window.scene is reports[0].scene, "the window does not show the first shot's scene")
     check_real_avatar_shading(shots, reports)
+    if test_card:
+        for shot, report in zip(shots, reports):
+            check_surface_test_card(report.scene, shot, report, work_dir, frame_index, blank)
     return shots, reports
 
 
 def check_synthetic_recording(work_dir):
-    folder = synthetic_shot.write_synthetic_recording(Path(work_dir) / "recording", with_shapes=True, with_lights=True)
+    folder = synthetic_shot.write_synthetic_recording(
+        Path(work_dir) / "recording", with_shapes=True, with_lights=True, with_surfaces=True
+    )
     for name, _, _, frame_count, _ in synthetic_shot.RECORDING_SHOTS:
         write_texture_movies(folder / name, frame_count)
     manifest = folder / RECORDING_MANIFEST_NAME
@@ -1345,6 +2398,8 @@ def check_synthetic_recording(work_dir):
     for shot, report in zip(shots, reports):
         check_synthetic_mesh_placement(report)
         check_synthetic_lights(shot, report)
+        check_synthetic_surfaces(report.scene, shot, report)
+    check(shots[0].surfaces[0].mesh_path == shots[1].surfaces[0].mesh_path, "the shots do not share the surface's mesh")
     check(
         reports[0].scene.frame_end != reports[1].scene.frame_end,
         "the two shots' scenes have the same frame range, so the check cannot tell them apart",
@@ -1355,18 +2410,57 @@ def is_recording(path: Path) -> bool:
     return path.name == RECORDING_MANIFEST_NAME or (path.is_dir() and (path / RECORDING_MANIFEST_NAME).is_file())
 
 
+def read_arguments(arguments):
+    """(paths, test_card, frame_index, blank) of the command line after Blender's own "--".
+    Exits with a line that says why on an argument the checks do not know, so a mistyped one
+    cannot pass for a run of the check it meant."""
+
+    def refuse(reason):
+        print(f"blender_checks: {reason}")
+        sys.exit(2)
+
+    paths = []
+    test_card = False
+    frame_index = None
+    blank = []
+    for argument in arguments:
+        if not argument.startswith("--"):
+            paths.append(argument)
+        elif argument == "--surface-test-card":
+            test_card = True
+        elif argument.startswith("--frame=") and argument[len("--frame=") :].isdigit():
+            if frame_index is not None:
+                refuse("--frame is given twice")
+            frame_index = int(argument[len("--frame=") :])
+        elif argument.startswith("--blank=") and argument[len("--blank=") :]:
+            blank.append(argument[len("--blank=") :])
+        else:
+            refuse(f"'{argument}' is not an argument of these checks. They are --surface-test-card, --frame=<plate frame> and --blank=<shape name>.")
+    if len(paths) > 1:
+        refuse(f"more than one path is given: {paths}. A value follows its argument after '=', with no space.")
+    if test_card and not paths:
+        refuse("--surface-test-card needs a shot folder or a recording.json")
+    if (frame_index is not None or blank) and not test_card:
+        refuse("--frame and --blank go with --surface-test-card")
+    return paths, test_card, frame_index, tuple(blank)
+
+
 def main():
-    arguments = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+    arguments, test_card, frame_index, blank = read_arguments(
+        sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+    )
     scene = bpy.context.scene
 
     # Blender keeps the texture movies open, so the folder may outlive the run
     with tempfile.TemporaryDirectory(prefix="mikan_shot_checks_", ignore_cleanup_errors=True) as work_dir:
         synthetic = not arguments
         if not synthetic and is_recording(Path(arguments[0])):
-            check_recording(Path(arguments[0]))
+            check_recording(Path(arguments[0]), test_card, work_dir, frame_index, blank)
         else:
             if synthetic:
-                folder = synthetic_shot.write_synthetic_shot(Path(work_dir) / "shot", with_shapes=True, with_lights=True)
+                folder = synthetic_shot.write_synthetic_shot(
+                    Path(work_dir) / "shot", with_shapes=True, with_lights=True, with_surfaces=True
+                )
                 write_texture_movies(folder, synthetic_shot.FRAME_COUNT)
             else:
                 folder = Path(arguments[0])
@@ -1376,11 +2470,17 @@ def main():
             check_imported_shot(scene, shot, report)
             if not synthetic:
                 check_real_avatar_shading([shot], [report])
+                if test_card:
+                    check_surface_test_card(scene, shot, report, work_dir, frame_index, blank)
             if synthetic:
                 check_synthetic_lights(shot, report)
                 check_light_keys_follow_the_camera(scene, shot)
                 check_light_without_cone_or_range(scene, shot)
                 check_shape_render(scene, shot, report, work_dir)
+                check_synthetic_surfaces(scene, shot, report)
+                check_surface_render(shot, work_dir)
+                check_surface_without_a_mesh_object(shot, work_dir)
+                check_quad_of_a_color_alpha_movie(scene, shot)
                 check_texture_frame_count_warnings(scene, shot)
                 check_unusable_stems_are_skipped(scene, shot, work_dir)
                 check_synthetic_mesh_placement(report)

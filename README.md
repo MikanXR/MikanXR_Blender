@@ -11,6 +11,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 - A sun lamp along the estimate's key light direction, switched off. Switch it on for a harder shadow than the estimate alone gives.
 - Each avatar the take recorded, imported from its VRM model and keyed on the frames of the take: the armature's position, its bones, and its shape keys. Its MToon materials are replaced by toon materials that the scene's lights and world light in Cycles.
 - Each quad shape the scene drew as a plane that plays the shape's texture movie, such as a browser window shown on a panel in the room
+- Each surface shape the scene drew as a mesh that shows its texture movie cut out by the picture's alpha, such as a 2D character on a bent card, and casts the cutout's shadow
 - Each DMX spot light of the scene's stage as a spot light, with its colour and power keyed on the frames they changed
 - Each audio stem the take recorded as a sound strip in the scene's sequencer, named by the stem's label, on a channel of its own, starting on the plate's first frame
 - A compositor that multiplies the plate by the Shadow Catcher pass and lays the render over it
@@ -48,7 +49,7 @@ A recording is a folder that holds one shot folder per stretch of a take that pl
 	shot_02_<scene>/
 ```
 
-Choose File > Import > Mikan Recording and pick the folder's `recording.json`. The import makes one Blender scene per shot, named after the shot's folder, and builds each as Mikan Shot builds its scene: its own camera, plate, world, sound strips and compositor. The names the import gives its cameras, collections, actions, worlds and lights end with the shot's folder name in parentheses, so the scenes keep names of their own. A mesh or a model that several shots share is imported once into each scene. After the import the window shows the first shot's scene.
+Choose File > Import > Mikan Recording and pick the folder's `recording.json`. The import makes one Blender scene per shot, named after the shot's folder, and builds each as Mikan Shot builds its scene: its own camera, plate, world, sound strips and compositor. The names the import gives its cameras, collections, actions, worlds and lights, and its surfaces' meshes, placing empties and materials, end with the shot's folder name in parentheses, so the scenes keep names of their own. A mesh or a model that several shots share is imported once into each scene. After the import the window shows the first shot's scene.
 
 The import options:
 
@@ -87,13 +88,15 @@ A texture has these members:
 
 - `name`: the name a shape uses to point at it
 - `file`: the movie, relative to the shot folder
-- `width`, `height`: the movie's size in pixels
+- `width`, `height`: the picture's size in pixels
 - `frame_count`: the movie's length in frames
+- `layout`: optional. Without it the movie is the picture, opaque. With `color_alpha` the movie is twice as wide as `width`: its left half is the picture's colour, not multiplied by its alpha, and its right half is the picture's alpha as grey. A texture of any other layout is not read: a shape that shows it is built without a picture, with a warning.
 
-A shape has these members:
+A shape's `kind` is `quad` or `surface`. A shape of another kind is skipped with a warning.
+
+A quad has these members:
 
 - `name`: the name the plane takes
-- `kind`: `quad`. A shape of another kind is skipped with a warning.
 - `width`, `height`: the quad's size in meters
 - `double_sided`: whether the scene drew both faces. The plane always renders both.
 - `transform`: 16 numbers, row-major, from the shape's own space to the world. It does not carry the size.
@@ -101,9 +104,39 @@ A shape has these members:
 
 A quad is the rectangle `width` by `height` in its own XY plane, centred on its origin and facing its +Z. The picture's top row is at its +Y, and the picture's left is at its -X when seen from +Z.
 
-The import makes one plane per quad, named after the shape, in the shot's collection. Its material is an emission of the texture movie at strength 1, so the plane shows the picture as it was, unlit. The movie plays one frame per scene frame from the frame that shows the plate's first frame, so it keeps time with the plate. Shapes that show the same texture share one material. A shape without a picture, or whose texture the shot does not list, gets a plain dark material. A shape whose movie is missing from the folder gets the dark material and a warning. A movie whose length is not the shot's or the plate's is reported with a warning.
+The import makes one plane per quad, named after the shape, in the shot's collection. Its material is an emission of the texture movie at strength 1, so the plane shows the picture as it was, unlit. The movie plays one frame per scene frame from the frame that shows the plate's first frame, so it keeps time with the plate. Shapes that show the same texture share one material. A shape without a picture, or whose texture the shot does not list or has a layout the add-on does not read, gets a plain dark material. A shape whose movie is missing from the folder gets the dark material and a warning. A movie whose length is not the shot's or the plate's is reported with a warning.
 
-A plane is seen by the camera only. It casts no shadow and gives no light, so it does not darken or brighten the room through the Shadow Catcher pass, and the scene's character is not lit by it. To light the character from a screen, turn on the plane's ray visibility under Object Properties > Visibility. A plane is not a shadow catcher: it is opaque in the render, so the composite shows it over the plate, and a mesh in front of it hides it.
+A plane is seen by the camera only. It casts no shadow and gives no light, so it does not darken or brighten the room through the Shadow Catcher pass, and the scene's character is not lit by it. To light the character from a screen, turn on the plane's ray visibility under Object Properties > Visibility. A plane is not a shadow catcher: it is opaque in the render, so the composite shows it over the plate, and a mesh in front of it hides it. A quad that shows a `color_alpha` texture shows the colour half, uncut. A quad's `casts_shadow` is not followed: a plane casts none.
+
+### Surfaces
+
+A surface is a picture on a bent mesh, drawn as a cutout: the picture shows where its alpha reaches a cutoff and nothing shows where it does not. It is how the scene draws a 2D character that a sender delivers as a transparent picture.
+
+```
+{"name": "SHP_Character", "kind": "surface",
+ "mesh": "../shared/meshes/<sha256>.glb",
+ "transform": [16 numbers],
+ "alpha_cutoff": 0.5, "casts_shadow": true, "double_sided": true,
+ "material": "surfaceCutout", "sampler": "rgbaTexture", "texture": "SRC_Character"}
+```
+
+A surface has these members:
+
+- `name`: the name the mesh takes
+- `mesh`: a glTF file with one mesh, in the shot folder or the recording's `shared` folder. A surface that showed nothing when the shot began, such as one whose sender was gone, is listed without it, and the import skips it with a warning. The mesh is in the surface's own space, in meters: the picture faces +Z, +Y is up, and the picture's left edge is at -X. Its UVs are the picture's, with v = 0 at the top row as glTF has it.
+- `transform`: 16 numbers, row-major, from the surface's own space to the world, with no scale
+- `alpha_cutoff`: from 0 to 1, 0.5 when left out. The picture shows where its alpha is the cutoff or more. A cutoff of 0 cuts nothing.
+- `casts_shadow`: whether the surface casts a shadow. True when left out.
+- `double_sided`: whether the scene drew both faces. True when left out, as the scene draws a surface.
+- `material`, `sampler`, `texture`: as for a quad
+
+The import makes one mesh per surface, named after the shape, under an empty named `<name> Root` that holds the transform, as for the shot's occlusion meshes. The mesh has a material of its own, named after the shape. It is an emission of the movie's colour half that only the camera sees, mixed with a transparent shader where the alpha half is under the cutoff. The movie keeps time with the plate as a quad's does. A surface that is not double sided is not seen from behind.
+
+A surface takes no light and no shadow: it shows the picture as it was. It gives no light either. With `casts_shadow` it shadows the shadow catchers and the rest of the scene through its cutout, under the scene's lights and its world alike, whichever face the light falls on. To every ray but the camera's it is a black body with holes. Without `casts_shadow` it is seen by the camera only, as a quad is.
+
+A surface whose texture has no `color_alpha` layout shows the whole picture, uncut, and the import says so. One without a picture, or whose movie is missing, gets the plain dark material. That material is an ordinary one: the surface takes the scene's light, and its whole mesh casts a shadow, with no cutout. One whose mesh file is missing is skipped with a warning.
+
+A surface's shadow shows in the composite only where a shadow catcher takes it. The catchers are the shot's occlusion meshes, so in a shot that carries none, nothing catches a surface's shadow until you add a catcher of your own, such as a plane on the floor with Object Properties > Visibility > Shadow Catcher on.
 
 ## Lights
 
@@ -182,7 +215,11 @@ A model can come in with two copies of one material, such as `Clothing` and `Clo
 - Where a material's shade colour is brighter than its base colour, the lit band shows the shade colour, not the base.
 - A light behind a surface gives it nothing. MikanStudio's shader gives it the shade colour.
 - Only spot lights are imported. Pixel grids are not exported.
-- Only quad shapes are imported. A texture movie is opaque, so a picture with transparent parts shows them as the movie's colour. A plane shows its picture as an emission and takes no light.
+- Only quad and surface shapes are imported. A texture movie without a `color_alpha` layout is opaque, so a picture with transparent parts shows them as the movie's colour. A plane or a surface shows its picture as an emission and takes no light.
+- A surface keeps the mesh and the transform it had when the shot began. A surface that moved or bent during the shot does not follow.
+- A surface's alpha is a half of an H.264 movie, which the compression blurs a little, so the cut edge can shimmer by a pixel from frame to frame. The cut is hard: a pixel shows or it does not, and a soft edge in the picture becomes a step at the cutoff.
+- Only camera rays see a surface's picture. To the rays of a reflection a surface that casts a shadow is black.
+- A surface's shadow needs a shadow catcher to land on. A shot with no occlusion meshes has none, so its surfaces' shadows do not show until a catcher is added by hand.
 - An avatar whose model the take does not hold is skipped with a warning. A client does not upload the model of a restricted avatar.
 - A VRM whose license asks for confirmation does not import from a script. Such an avatar is skipped with a warning.
 - Bones are matched to the track's joints by name, and shape keys to its morph targets by name. A joint or morph target with no match is left unkeyed, and the import says how many.
@@ -196,7 +233,7 @@ The pure modules run under pytest:
 python -m pytest tests
 ```
 
-The checks that need Blender run headless. With no argument they use a synthetic shot and a synthetic recording. With a shot folder they check that shot's camera against its own meshes. With a `recording.json` they import every shot of the recording and check each scene the same way, and that each scene is there under its shot's name:
+The checks that need Blender run headless. With no argument they use a synthetic shot and a synthetic recording. With a shot folder they check that shot's camera against its own meshes, or against its surfaces when it has no meshes, and each surface against its mesh file. With a `recording.json` they import every shot of the recording and check each scene the same way, and that each scene is there under its shot's name:
 
 ```
 blender --background --factory-startup --python tests/blender_checks.py
@@ -204,7 +241,21 @@ blender --background --factory-startup --python tests/blender_checks.py -- <shot
 blender --background --factory-startup --python tests/blender_checks.py -- <recording folder>/recording.json
 ```
 
-A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length. Its shapes include one of each case: a quad whose movie the checks write through Blender's own encoder, a second quad sharing that movie, one whose movie is missing, one without a picture, one naming a texture the shot does not list, and a shape of an unknown kind. The checks hold each plane's corners to the shot's camera as they hold the meshes, read the picture back from a render on two frames, and check the material's movie and its timing. The synthetic recording has two shots of different lengths that share one mesh in `shared/meshes`. The first has the avatar, with its model in `shared/avatars`, and the audio stems. Both carry the shapes, and the checks hold that each scene plays a movie image of its own, so each keeps its own timing. The synthetic shots also carry three lights: a spot that changes colour, goes dark and comes back, a spot that is dark throughout, and a light of an unknown kind. The checks hold each spot's place, that its -Z points along the shot's light direction, its cone, and its colour and power on every frame, half a frame before each key included. A second pass keys a light on a take whose plate holds a frame, and holds that each key waits for the frame the camera is keyed on, and that keys past the last plate frame land on the last frame with one warning.
+A take whose surfaces all show MikanXR's surface test sender takes one more flag, which renders each scene and reads the sender's picture and its shadow back:
+
+```
+blender --background --factory-startup --python tests/blender_checks.py -- <recording folder>/recording.json --surface-test-card
+```
+
+The sender's picture is eight bands down the central half of its width, the top one white at an alpha byte of 128 and the others opaque red, green, blue, yellow, cyan, magenta and white, with nothing at the sides. Through the shot's camera on one plate frame, each band must show its colour, top band first, the top band kept or cut as its alpha stands against the surface's cutoff, and the sides nothing. On a shadow catcher laid on the stage floor and seen from above, under the first lit spot light alone, the floor must be in shadow under the bands and not under the sides. The shot's other lights are hidden for that render. When every spot light is dark on that frame, a light of the check's own stands where the first one is. A shot with no spot lights has no shadow read, and the check prints that.
+
+Where the bands and the sides lie on a surface comes from its mesh file's UVs, so a mesh cropped to a part of the picture is held to that part. The picture is the same mirrored, so a mesh of the whole picture does not tell a mirrored one. A mesh cropped to one side does, and so does the synthetic shot.
+
+The frame is the middle plate frame, or the one `--frame=<plate frame>` gives, counted from 0. Each `--blank=<shape name>` names a shape whose movie holds no picture on that frame, as when its sender started after the shot did. That surface must show nothing and shade nothing. The checks refuse an argument they do not know, a value given after a space in place of `=`, and `--frame` or `--blank` without `--surface-test-card`.
+
+For any shot, each surface's vertices and UVs are held to its mesh file, read by the checks apart from Blender's importer, and every surface the shot lists must be built or skipped with a warning. A shot without meshes is checked by its surfaces' vertices.
+
+A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length. Its shapes include one of each case: a quad whose movie the checks write through Blender's own encoder, a second quad sharing that movie, one whose movie is missing, one without a picture, one naming a texture the shot does not list, and a shape of an unknown kind. The checks hold each plane's corners to the shot's camera as they hold the meshes, read the picture back from a render on two frames, and check the material's movie and its timing. The synthetic shot's surfaces share one bent strip of a mesh that shows a crop of the picture's width, and a `color_alpha` movie the checks write, whose alpha is nothing at the sides, whole in the middle and a half in one band. The surfaces are one of each case: cut out by its alpha, showing an opaque movie, with its movie missing, without a picture, showing a texture of an unknown layout, which is built dark, naming a mesh file the shot does not hold, which is skipped with a warning, and a shape of an unknown kind. A surface whose file holds no mesh must be skipped and leave nothing behind. The checks hold each mesh's vertices and UVs to the shot's values and each material's wiring. A render before a shadow catcher under one sun must show the picture's colours where the alpha is whole, nothing where it is cut, the half band at a cutoff of 0.25 and not at 0.75, everything at a cutoff of 0, a shadow under what shows and none under what is cut, no shadow at all without `casts_shadow`, the movie's second frame on the scene's second, and nothing from behind when single sided. Under a uniform world alone, a white plane beside the surface must be as bright with the surface's picture as with the picture black. On a flat mesh that spans the whole picture, the last column must show its colour whole and the first, where the alpha is nothing, must show nothing, so neither half of the movie bleeds into the other. The synthetic recording has two shots of different lengths that share one mesh in `shared/meshes`, and the surfaces' mesh. The first has the avatar, with its model in `shared/avatars`, and the audio stems. Both carry the shapes, and the checks hold that each scene plays a movie image of its own, so each keeps its own timing. The synthetic shots also carry three lights: a spot that changes colour, goes dark and comes back, a spot that is dark throughout, and a light of an unknown kind. The checks hold each spot's place, that its -Z points along the shot's light direction, its cone, and its colour and power on every frame, half a frame before each key included. A second pass keys a light on a take whose plate holds a frame, and holds that each key waits for the frame the camera is keyed on, and that keys past the last plate frame land on the last frame with one warning.
 
 The toon material is checked without the VRM add-on, from a description written by hand. A sphere under one spot light must show the base colour where the light is inside the ramp and the shade colour past it, each at the value the light's strength predicts, and one colour all over under a uniform world with the light off. A plane holds the alpha modes, the single sided case and the emission. The rule for a model's material copies is held on materials made by hand.
 
