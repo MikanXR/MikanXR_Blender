@@ -195,6 +195,16 @@ class ShotLight:
 
 
 @dataclass
+class ShotLens:
+    """The camera's depth of field, as it stood when the shot began."""
+
+    # Meters from the camera along its forward axis to the plane in focus
+    focus_distance: float = 1.0
+    # The entrance pupil's diameter in millimeters. 0 is no depth of field.
+    aperture_diameter_mm: float = 0.0
+
+
+@dataclass
 class Shot:
     folder: Path
     producer: str
@@ -217,6 +227,8 @@ class Shot:
     # The surface shapes
     surfaces: list = field(default_factory=list)
     lights: list = field(default_factory=list)
+    # A shot without a lens member has no depth of field
+    lens: ShotLens = field(default_factory=ShotLens)
     version: int = 1
     # Set when the shot is one of a recording's: the recording's id, the shot's place in it,
     # and the scene it recorded
@@ -766,6 +778,17 @@ def load_lights(folder: Path, relative: str, warnings: list, shared: Path | None
     return lights
 
 
+def load_lens(block) -> ShotLens:
+    """shot.json's lens member. Both of its values are required."""
+    label = f"{MANIFEST_NAME} lens"
+    if not isinstance(block, dict):
+        raise ShotError(f"{MANIFEST_NAME} has a malformed lens.")
+    return ShotLens(
+        focus_distance=_positive_number(block, "focus_distance", label),
+        aperture_diameter_mm=_non_negative_number(block, "aperture_diameter_mm", label),
+    )
+
+
 def _read_recording_keys(manifest: dict, shot: Shot):
     """The keys a shot written as part of a recording carries. Each is optional."""
     recording_id = manifest.get("recording", "")
@@ -829,6 +852,9 @@ def load_shot(path) -> Shot:
 
     camera_path = _member_path(folder, _require(manifest, "camera", MANIFEST_NAME), MANIFEST_NAME, shared)
     shot.frames = load_camera_track(camera_path)
+
+    if "lens" in manifest:
+        shot.lens = load_lens(manifest["lens"])
 
     for index, entry in enumerate(manifest.get("meshes", [])):
         if not isinstance(entry, dict):

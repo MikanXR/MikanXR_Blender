@@ -228,6 +228,21 @@ def lens_from_intrinsics(fx, image_width):
     return fx * SENSOR_WIDTH_MM / image_width
 
 
+def aperture_fstop(lens_mm, aperture_diameter_mm):
+    """Blender's aperture_fstop for an entrance pupil aperture_diameter_mm wide, behind a lens
+    of lens_mm on the SENSOR_WIDTH_MM sensor. aperture_diameter_mm must be above 0.
+
+    Mikan blurs a point at depth d by a disc whose diameter in pixels is
+    fx * aperture * |1/focus - 1/d|, with fx the focal length in pixels and the aperture in
+    meters. Blender's thin lens has a pupil of lens / fstop and blurs the same point on the
+    sensor by lens * (lens / fstop) * |1/focus - 1/d|, which over the sensor width in pixels is
+    fx * (lens / fstop) * |1/focus - 1/d|. The sensor width cancels, so the pupil of the shot's
+    diameter gives the same pixels, and the f-stop is lens over that diameter. It is the real
+    lens's f-number only when the real sensor is SENSOR_WIDTH_MM wide.
+    """
+    return lens_mm / aperture_diameter_mm
+
+
 def shift_from_intrinsics(cx, cy, image_width, image_height, pixel_aspect=1.0):
     """Blender's shift_x and shift_y for a principal point in pixels from the top left.
 

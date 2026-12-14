@@ -46,6 +46,7 @@ from mikanxr_blender.shot import (  # noqa: E402
     light_keys_by_frame,
     load_recording,
     load_shot,
+    records_by_frame,
 )
 
 PIXEL_TOLERANCE = 0.5
@@ -129,6 +130,170 @@ def check_reprojection(scene, shot, report):
     print(f"reprojection {scene.name}: {compared} points over {len(sample_frames)} frames, worst error {worst:.4f} px")
     check(compared > 0, "no point was in front of the camera")
     check(worst <= PIXEL_TOLERANCE, f"reprojection error {worst:.3f} px exceeds {PIXEL_TOLERANCE} px")
+
+
+def check_depth_of_field(scene, shot, report):
+    """The camera's depth of field is the shot's lens: off with a closed aperture, and with an
+    open one on, at the shot's focus distance, with an f-stop on every frame that is that
+    frame's lens over the pupil's diameter."""
+    lens = shot.lens
+    camera_data = report.camera.data
+    said = [info for info in report.infos if info.startswith("Depth of field is on")]
+    if lens.aperture_diameter_mm <= 0.0:
+        check(not camera_data.dof.use_dof, f"{scene.name}: depth of field is on for a shot whose aperture is closed")
+        check(not said, f"{scene.name}: the report says depth of field is on for a shot whose aperture is closed")
+        return
+    check(camera_data.dof.use_dof, f"{scene.name}: depth of field is off for a shot whose aperture is open")
+    check(len(said) == 1, f"{scene.name}: the report does not say once that depth of field is on")
+    # Blender holds both in 32 bit floats
+    focus = camera_data.dof.focus_distance
+    check(abs(focus - lens.focus_distance) <= 1.0e-6 * lens.focus_distance, f"{scene.name}: the focus distance is {focus}, not {lens.focus_distance}")
+    worst = 0.0
+    for number, record in enumerate(records_by_frame(shot, report.plate_rate), start=1):
+        evaluated = camera_data.evaluated_get(evaluated_at(scene, number))
+        expected = convert.lens_from_intrinsics(record.fx, shot.image_width) / lens.aperture_diameter_mm
+        worst = max(worst, abs(evaluated.dof.aperture_fstop - expected) / expected)
+        check(evaluated.dof.focus_distance == focus, f"{scene.name}: the focus distance changes on frame {number}")
+    print(f"depth of field {scene.name}: focus {focus:.4f} m, worst f-stop error {worst:.2e} of the f-stop")
+    check(worst <= 1.0e-6, f"{scene.name}: the f-stop is {worst:.2e} of itself off the lens over the pupil")
+
+
+# The lens of the shot the blur is rendered through, and the depths of the card it renders.
+# The pupil is wide and the card well in front of the focus, so its edge blurs over many
+# pixels at the small render size. The second card is on the focus plane and stays sharp.
+DOF_RENDER_LENS = {"focus_distance": 4.0, "aperture_diameter_mm": 60.0}
+DOF_CARD_DEPTHS = (0.8, 4.0)
+DOF_RENDER_PERCENTAGE = 25
+DOF_RENDER_SAMPLES = 64
+# How far the blurred edge's 10 to 90 percent width may be from the disc's. The 64 samples
+# of a pixel, averaged over every row of the render, leave about 0.002 of noise on the
+# profile, a few hundredths of a pixel on a crossing, and the linear reading between pixel
+# centres is as close on a curve 15 pixels wide. Measured, the width was 0.03 px off.
+DOF_WIDTH_TOLERANCE_PX = 0.25
+# A sharp edge between two pixel centres reads 0.8 px wide, its 10 and 90 percent points
+# interpolated a tenth of a pixel from each centre
+DOF_SHARP_WIDTH_PX = 0.8
+
+
+def disc_edge_width(diameter):
+    """The 10 to 90 percent width of an edge blurred by a uniform disc of the diameter.
+
+    The share of a disc of radius 1 left of t is (acos(-t) + t sqrt(1 - t^2)) / pi. It is 0.9
+    at t90, so the width between the 10 and 90 percent points is t90 times the diameter.
+    """
+    low, high = 0.0, 1.0
+    for _ in range(60):
+        t = 0.5 * (low + high)
+        if (math.acos(-t) + t * math.sqrt(1.0 - t * t)) / math.pi < 0.9:
+            low = t
+        else:
+            high = t
+    return 0.5 * (low + high) * diameter
+
+
+def crossing(profile, level):
+    """Where a falling profile, one value per pixel centre, first crosses a level, in pixels."""
+    for x in range(len(profile) - 1):
+        a, b = profile[x], profile[x + 1]
+        if a >= level > b:
+            return x + 0.5 + (a - level) / (a - b)
+    return None
+
+
+def check_depth_of_field_render(work_dir):
+    """Renders the edge of a white card through the camera of a shot with an open aperture,
+    and holds the edge's blur to what MikanXR draws: a disc fx * aperture * |1/focus - 1/depth|
+    pixels across.
+
+    The card faces the camera at a known depth, its edge on the principal point's column,
+    white to the left over a black world, so each row across the edge is the share of the
+    blur disc that covers the card. The rows are averaged to take the noise out. The pixel
+    filter is all but turned off, so a pixel reads the profile at its centre and adds no blur
+    of its own.
+    """
+    folder = synthetic_shot.write_synthetic_shot(
+        Path(work_dir) / "dof shot", with_lighting=False, with_avatars=False, with_audio=False, with_lens=True
+    )
+    manifest_path = folder / MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["lens"] = dict(DOF_RENDER_LENS)
+    # Nothing but the camera and the card
+    manifest.pop("meshes")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    shot = load_shot(folder)
+
+    scene = bpy.data.scenes.new("dof check")
+    window = bpy.context.window
+    shown = window.scene
+    try:
+        report = build_scene.build_scene(bpy.context, shot, with_compositor=False, scene=scene, label="dof check")
+        window.scene = scene
+        camera = report.camera
+        render = scene.render
+        render.resolution_percentage = DOF_RENDER_PERCENTAGE
+        render.film_transparent = False
+        render.use_compositing = False
+        scene.cycles.filter_width = 0.01
+        render.image_settings.file_format = "OPEN_EXR"
+        scene.cycles.samples = DOF_RENDER_SAMPLES
+        scene.cycles.use_denoising = False
+        scene.cycles.max_bounces = 0
+        scene.world = None
+
+        material = bpy.data.materials.new("dof check card")
+        material.use_nodes = True
+        nodes = material.node_tree.nodes
+        nodes.clear()
+        emission = nodes.new("ShaderNodeEmission")
+        emission.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        emission.inputs["Strength"].default_value = 1.0
+        output = nodes.new("ShaderNodeOutputMaterial")
+        material.node_tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+
+        record = shot.frames[0]
+        scale = DOF_RENDER_PERCENTAGE / 100.0
+        fx = record.fx * scale
+        edge_column = record.cx * scale
+        aperture_m = DOF_RENDER_LENS["aperture_diameter_mm"] / 1000.0
+        focus = DOF_RENDER_LENS["focus_distance"]
+        scene.frame_set(1)
+
+        for depth in DOF_CARD_DEPTHS:
+            mesh = bpy.data.meshes.new(f"dof check card {depth}")
+            # In the camera's space: left of its axis, facing it, depth meters ahead
+            mesh.from_pydata([(-5.0, -5.0, -depth), (0.0, -5.0, -depth), (0.0, 5.0, -depth), (-5.0, 5.0, -depth)], [], [(0, 1, 2, 3)])
+            mesh.materials.append(material)
+            card = bpy.data.objects.new(f"dof check card {depth}", mesh)
+            scene.collection.objects.link(card)
+            card.parent = camera
+            bpy.context.view_layer.update()
+
+            width, height, pixels = render_pixels(scene, Path(work_dir) / "dof.exr")
+            profile = [sum(pixels[4 * (row * width + column)] for row in range(height)) / height for column in range(width)]
+            bright, dark = crossing(profile, 0.9), crossing(profile, 0.1)
+            diameter = fx * aperture_m * abs(1.0 / focus - 1.0 / depth)
+            expected = disc_edge_width(diameter)
+            found = None if bright is None or dark is None else dark - bright
+            print(
+                f"depth of field render, card at {depth} m: edge 10-90 width {found if found is None else round(found, 3)} px, "
+                f"expected {expected:.3f} px from a blur disc of {diameter:.3f} px, "
+                f"plateaus {profile[0]:.3f} and {profile[-1]:.3f}, edge centre {crossing(profile, 0.5)} px against {edge_column:.3f} px"
+            )
+            check(found is not None, f"depth of field render, card at {depth} m: the edge was not found")
+            if found is not None and diameter > 0.0:
+                check(
+                    abs(found - expected) <= DOF_WIDTH_TOLERANCE_PX,
+                    f"depth of field render, card at {depth} m: the edge is {found:.3f} px wide, not {expected:.3f} px",
+                )
+            elif found is not None:
+                check(
+                    found <= DOF_SHARP_WIDTH_PX + 1.0e-3,
+                    f"depth of field render, card at {depth} m: the edge on the focus plane is {found:.3f} px wide, not sharp",
+                )
+            bpy.data.objects.remove(card)
+    finally:
+        window.scene = shown
+        bpy.data.scenes.remove(scene)
 
 
 def check_synthetic_mesh_placement(report):
@@ -2292,6 +2457,7 @@ def check_imported_shot(scene, shot, report):
     check(abs(scene_rate - report.plate_rate) <= 1.0e-6 * report.plate_rate, f"{scene.name}: the scene runs at {scene_rate}, not the plate's {report.plate_rate}")
     check(scene.frame_end == max(frame_numbers(shot, report.plate_rate)), f"{scene.name}: the frame range does not cover the track")
     check_reprojection(scene, shot, report)
+    check_depth_of_field(scene, shot, report)
     report_avatars(shot, report)
     check_sound_strips(scene, shot, report)
     check_lights(scene, shot, report)
@@ -2492,6 +2658,7 @@ def main():
                 check_mtoon_reader()
                 check_environment_orientation(scene, work_dir)
                 check_synthetic_recording(work_dir)
+                check_depth_of_field_render(work_dir)
 
     if failures:
         print(f"{len(failures)} check(s) failed")

@@ -550,6 +550,71 @@ def test_pixel_aspect_is_square_for_matching_focal_lengths():
     assert (x, y) == (pytest.approx(1.02), 1.0)
 
 
+def test_a_shot_without_a_lens_has_no_depth_of_field(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
+    assert (shot.lens.focus_distance, shot.lens.aperture_diameter_mm) == (1.0, 0.0)
+
+
+def test_loads_the_lens(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_lens=True))
+    assert shot.lens.focus_distance == synthetic_shot.LENS["focus_distance"]
+    assert shot.lens.aperture_diameter_mm == synthetic_shot.LENS["aperture_diameter_mm"]
+
+
+def test_a_lens_may_be_closed_and_take_whole_numbers(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    _rewrite_manifest(folder, lambda m: m.update(lens={"focus_distance": 3, "aperture_diameter_mm": 0}))
+    lens = shot_module.load_shot(folder).lens
+    assert (lens.focus_distance, lens.aperture_diameter_mm) == (3.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "lens, message",
+    [
+        ([2.0, 10.0], "malformed lens"),
+        ({"aperture_diameter_mm": 10.0}, "lens has no valid 'focus_distance'"),
+        ({"focus_distance": 2.0}, "lens has no valid 'aperture_diameter_mm'"),
+        ({"focus_distance": 0.0, "aperture_diameter_mm": 10.0}, "lens has no valid 'focus_distance'"),
+        ({"focus_distance": -1.0, "aperture_diameter_mm": 10.0}, "lens has no valid 'focus_distance'"),
+        ({"focus_distance": "2", "aperture_diameter_mm": 10.0}, "lens has no valid 'focus_distance'"),
+        ({"focus_distance": True, "aperture_diameter_mm": 10.0}, "lens has no valid 'focus_distance'"),
+        ({"focus_distance": math.inf, "aperture_diameter_mm": 10.0}, "lens has no valid 'focus_distance'"),
+        ({"focus_distance": 2.0, "aperture_diameter_mm": -0.5}, "lens has no valid 'aperture_diameter_mm'"),
+        ({"focus_distance": 2.0, "aperture_diameter_mm": math.nan}, "lens has no valid 'aperture_diameter_mm'"),
+    ],
+)
+def test_refuses_a_malformed_lens(tmp_path, lens, message):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    _rewrite_manifest(folder, lambda m: m.update(lens=lens))
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_shot(folder)
+
+
+def test_aperture_fstop_is_the_lens_over_the_pupil():
+    assert convert.aperture_fstop(50.0, 25.0) == pytest.approx(2.0)
+    assert convert.aperture_fstop(36.0, 12.5) == pytest.approx(2.88)
+
+
+@pytest.mark.parametrize("fx, image_width", [(1450.1, 1920), (600.0, 640), (3000.0, 1280)])
+def test_blender_blurs_by_the_pixels_mikan_does(fx, image_width):
+    aperture_mm = 12.5
+    focus, depth = 2.2, 0.9
+    lens_mm = convert.lens_from_intrinsics(fx, image_width)
+    fstop = convert.aperture_fstop(lens_mm, aperture_mm)
+    # Blender's thin lens on the sensor, in millimeters, then in pixels across its width
+    sensor_blur_mm = lens_mm * (lens_mm / fstop) * abs(1.0 / (focus * 1000.0) - 1.0 / (depth * 1000.0))
+    blender_pixels = sensor_blur_mm / convert.SENSOR_WIDTH_MM * image_width
+    mikan_pixels = fx * aperture_mm / 1000.0 * abs(1.0 / focus - 1.0 / depth)
+    assert blender_pixels == pytest.approx(mikan_pixels)
+
+
+def test_the_recording_carries_the_lens_on_its_first_shot_only(tmp_path):
+    recording = _recording(tmp_path)
+    lenses = [shot_module.load_shot(recording / name).lens for name, *_ in synthetic_shot.RECORDING_SHOTS]
+    assert lenses[0].aperture_diameter_mm == synthetic_shot.LENS["aperture_diameter_mm"]
+    assert lenses[1].aperture_diameter_mm == 0.0
+
+
 def _recording(tmp_path):
     return synthetic_shot.write_synthetic_recording(tmp_path / "recording")
 

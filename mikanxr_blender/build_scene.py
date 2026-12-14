@@ -189,9 +189,31 @@ def _build_camera(scene, collection, shot: Shot, plate_rate: float, report: Impo
     _set_fcurve(data_action, camera_data, "lens", 0, key_frames, lenses)
     _set_fcurve(data_action, camera_data, "shift_x", 0, key_frames, shifts_x)
     _set_fcurve(data_action, camera_data, "shift_y", 0, key_frames, shifts_y)
+    _set_depth_of_field(camera_data, data_action, shot, key_frames, lenses, report)
 
     report.camera = camera
     return camera
+
+
+def _set_depth_of_field(camera_data, data_action, shot: Shot, key_frames, lenses, report: ImportReport):
+    """Turns depth of field on for a shot whose aperture is open. The f-stop follows the lens,
+    so it is keyed on the lens's frames, in its action."""
+    lens = shot.lens
+    if lens.aperture_diameter_mm <= 0.0:
+        return
+    fstops = [convert.aperture_fstop(lens_mm, lens.aperture_diameter_mm) for lens_mm in lenses]
+    dof = camera_data.dof
+    dof.use_dof = True
+    dof.focus_distance = lens.focus_distance
+    dof.aperture_fstop = fstops[0]
+    _set_fcurve(data_action, camera_data, "dof.aperture_fstop", 0, key_frames, fstops)
+
+    low, high = min(fstops), max(fstops)
+    stops = f"f/{low:.2f}" if f"{low:.2f}" == f"{high:.2f}" else f"f/{low:.2f} to f/{high:.2f}"
+    report.info(
+        f"Depth of field is on: focus at {lens.focus_distance:.3f} m, {stops} for the "
+        f"{lens.aperture_diameter_mm:g} mm aperture."
+    )
 
 
 def _load_plate(shot: Shot, report: ImportReport, label: str):
