@@ -708,3 +708,121 @@ def test_refuses_a_malformed_recording(tmp_path, change, message):
     _rewrite_recording(folder, change)
     with pytest.raises(shot_module.ShotError, match=message):
         shot_module.load_recording(folder)
+
+
+def _shapes_shot(tmp_path, change=None):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_shapes=True)
+    if change is not None:
+        _rewrite_manifest(folder, change)
+    return shot_module.load_shot(folder)
+
+
+def test_loads_the_synthetic_textures_and_shapes(tmp_path):
+    shot = _shapes_shot(tmp_path)
+    assert [texture.name for texture in shot.textures] == [name for name, _ in synthetic_shot.TEXTURES]
+    texture = shot.textures[0]
+    assert texture.path == (shot.folder / "textures" / "SRC_Browser.mp4").resolve()
+    assert (texture.width, texture.height, texture.frame_count) == (
+        synthetic_shot.TEXTURE_WIDTH,
+        synthetic_shot.TEXTURE_HEIGHT,
+        synthetic_shot.FRAME_COUNT,
+    )
+
+    # The sphere is skipped, and the rest keep their order
+    built = [entry for entry in synthetic_shot.SHAPES if entry[1] == "quad"]
+    assert [shape.name for shape in shot.shapes] == [name for name, *_ in built]
+    first = shot.shapes[0]
+    assert (first.kind, first.width, first.height, first.double_sided) == ("quad", 0.32, 0.18, True)
+    assert first.local_to_world == synthetic_shot.shape_local_to_world(0)
+    assert (first.material, first.sampler, first.texture) == ("shapePT", "rgbaTexture", "SRC_Browser")
+    assert shot.shapes[1].double_sided is False
+
+
+def test_a_texture_movie_whose_file_is_missing_still_loads(tmp_path):
+    shot = _shapes_shot(tmp_path)
+    assert not shot.textures[1].path.exists()
+    assert shot.shapes[2].texture == "SRC_Missing"
+
+
+def test_a_shape_without_a_texture_has_no_picture(tmp_path):
+    shot = _shapes_shot(tmp_path)
+    blank = next(shape for shape in shot.shapes if shape.name == "SHP_Blank")
+    assert (blank.texture, blank.material, blank.sampler) == (None, "", "")
+
+
+def test_a_shape_naming_an_unlisted_texture_keeps_no_picture_with_a_warning(tmp_path):
+    shot = _shapes_shot(tmp_path)
+    unlisted = next(shape for shape in shot.shapes if shape.name == "SHP_Unlisted")
+    assert unlisted.texture is None
+    assert any("'SHP_Unlisted'" in w and "'SRC_Unlisted'" in w for w in shot.warnings)
+
+
+def test_a_shape_of_an_unknown_kind_is_skipped_with_a_warning(tmp_path):
+    shot = _shapes_shot(tmp_path)
+    assert all(shape.name != "SHP_Ball" for shape in shot.shapes)
+    assert any("'SHP_Ball' is skipped" in w and "'sphere'" in w for w in shot.warnings)
+
+
+def test_shapes_and_textures_are_optional(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
+    assert shot.textures == [] and shot.shapes == [] and shot.warnings == []
+
+
+def test_shapes_without_textures_have_no_picture(tmp_path):
+    shot = _shapes_shot(tmp_path, lambda m: m.pop("textures"))
+    assert shot.textures == []
+    assert all(shape.texture is None for shape in shot.shapes)
+    assert sum("which the shot does not list" in w for w in shot.warnings) == 4
+
+
+def test_a_version_2_shot_of_a_recording_reads_its_shapes(tmp_path):
+    folder = synthetic_shot.write_synthetic_recording(tmp_path / "recording", with_shapes=True)
+    shot = shot_module.load_shot(_first_shot_folder(folder))
+    assert shot.version == 2
+    assert len(shot.shapes) == 5 and shot.textures[0].path.parent == (shot.folder / "textures").resolve()
+
+
+def test_refuses_a_texture_outside_the_folder(tmp_path):
+    with pytest.raises(shot_module.ShotError, match="outside the shot folder"):
+        _shapes_shot(tmp_path, lambda m: m["textures"][0].update(file="../outside.mp4"))
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda m: m.update(textures={}), "'textures' is not a list"),
+        (lambda m: m["textures"].append("x"), "texture 2 is malformed"),
+        (lambda m: m["textures"][0].pop("name"), "texture 0 has no valid 'name'"),
+        (lambda m: m["textures"][1].update(name="SRC_Browser"), "'SRC_Browser' more than once"),
+        (lambda m: m["textures"][0].update(file=""), "empty member"),
+        (lambda m: m["textures"][0].update(width=0), "texture 0 has no valid 'width'"),
+        (lambda m: m["textures"][0].update(frame_count=-1), "texture 0 has no valid 'frame_count'"),
+        (lambda m: m.update(shapes={}), "'shapes' is not a list"),
+        (lambda m: m["shapes"].append(3), "shape 6 is malformed"),
+        (lambda m: m["shapes"][0].update(name=""), "shape 0 has no valid 'name'"),
+        (lambda m: m["shapes"][0].update(width=-0.1), "shape 0 has no valid 'width'"),
+        (lambda m: m["shapes"][0].update(height="0.1"), "shape 0 has no valid 'height'"),
+        (lambda m: m["shapes"][0].update(double_sided="yes"), "'double_sided' is not true or false"),
+        (lambda m: m["shapes"][0].pop("transform"), "no 'transform'"),
+        (lambda m: m["shapes"][0].update(transform=[1.0] * 12), "16 numbers"),
+        (lambda m: m["shapes"][0].update(texture=4), "'texture' is not a string"),
+    ],
+)
+def test_refuses_malformed_shapes_and_textures(tmp_path, change, message):
+    with pytest.raises(shot_module.ShotError, match=message):
+        _shapes_shot(tmp_path, change)
+
+
+def test_shape_matrix_puts_a_local_corner_at_the_converted_world_point():
+    transform = synthetic_shot.shape_local_to_world(1)
+    matrix = convert.shape_matrix_to_blender(transform)
+    for corner, _ in convert.quad_corners(0.4, 0.3):
+        expected = convert.point_to_blender(_transform_point(transform, corner))
+        _assert_points_close(_transform_point(matrix, corner), expected)
+
+
+def test_quad_corners_put_the_picture_top_at_plus_y_and_its_left_at_minus_x():
+    for (x, y, z), (u, v) in convert.quad_corners(0.4, 0.3):
+        assert z == 0.0 and abs(x) == pytest.approx(0.2) and abs(y) == pytest.approx(0.15)
+        assert u == (1.0 if x > 0.0 else 0.0)
+        assert v == (1.0 if y > 0.0 else 0.0)

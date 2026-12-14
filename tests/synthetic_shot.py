@@ -1,7 +1,8 @@
 """Writes a small shot folder, and a recording of two shots, with known contents, for the tests.
 
 Pure Python. The plate is not a real movie: the import warns and carries on without one.
-The audio stems are real WAV files.
+The audio stems are real WAV files. With shapes, the texture movies are not written: the
+Blender checks render the one they need and leave the other missing.
 """
 
 from __future__ import annotations
@@ -301,7 +302,67 @@ def _write_audio(folder: Path) -> dict:
     return {"stems": stems}
 
 
-def write_synthetic_shot(folder, with_lighting=True, with_avatars=True, with_audio=True, frame_count=FRAME_COUNT) -> Path:
+TEXTURE_WIDTH = 64
+TEXTURE_HEIGHT = 48
+# (name, file). The first movie is not written here: the Blender checks render it. The
+# second is never written, so its shape is dark.
+TEXTURES = [
+    ("SRC_Browser", "textures/SRC_Browser.mp4"),
+    ("SRC_Missing", "textures/SRC_Missing.mp4"),
+]
+
+
+def shape_local_to_world(index):
+    """A turn about +Y and a tilt about +X, and a move, so a quad faces the camera at an angle
+    and a wrong composition shows."""
+    yaw = math.radians(20.0 - 15.0 * index)
+    pitch = math.radians(10.0)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    # yaw @ pitch
+    return [
+        [cy, sy * sp, sy * cp, -0.3 + 0.25 * index],
+        [0.0, cp, -sp, 1.0 + 0.05 * index],
+        [-sy, cy * sp, cy * cp, -0.6],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+# (name, kind, width, height, texture). The shapes the import builds come first, in order.
+SHAPES = [
+    ("SHP_TierList", "quad", 0.32, 0.18, "SRC_Browser"),
+    ("SHP_TierListCopy", "quad", 0.16, 0.12, "SRC_Browser"),
+    ("SHP_Missing", "quad", 0.2, 0.1, "SRC_Missing"),
+    ("SHP_Blank", "quad", 0.1, 0.2, None),
+    ("SHP_Unlisted", "quad", 0.12, 0.12, "SRC_Unlisted"),
+    ("SHP_Ball", "sphere", 0.1, 0.1, None),
+]
+
+
+def shapes_block(frame_count):
+    textures = [
+        {"name": name, "file": file, "width": TEXTURE_WIDTH, "height": TEXTURE_HEIGHT, "frame_count": frame_count}
+        for name, file in TEXTURES
+    ]
+    shapes = []
+    for index, (name, kind, width, height, texture) in enumerate(SHAPES):
+        entry = {
+            "name": name,
+            "kind": kind,
+            "width": width,
+            "height": height,
+            "double_sided": index % 2 == 0,
+            "transform": _flatten(shape_local_to_world(index)),
+        }
+        if texture is not None:
+            entry.update(material="shapePT", sampler="rgbaTexture", texture=texture)
+        shapes.append(entry)
+    return textures, shapes
+
+
+def write_synthetic_shot(
+    folder, with_lighting=True, with_avatars=True, with_audio=True, frame_count=FRAME_COUNT, with_shapes=False
+) -> Path:
     folder = Path(folder)
     (folder / "meshes").mkdir(parents=True, exist_ok=True)
 
@@ -385,6 +446,9 @@ def write_synthetic_shot(folder, with_lighting=True, with_avatars=True, with_aud
     if with_audio:
         manifest["audio"] = _write_audio(folder)
 
+    if with_shapes:
+        manifest["textures"], manifest["shapes"] = shapes_block(frame_count)
+
     (folder / "shot.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return folder
 
@@ -411,15 +475,16 @@ def _move_to_shared(recording: Path, source: Path, kind: str, extension: str) ->
     return f"../shared/{kind}/{name}"
 
 
-def write_synthetic_recording(folder) -> Path:
+def write_synthetic_recording(folder, with_shapes=False) -> Path:
     """A recording of two version 2 shots that share one mesh in shared/meshes. The first
-    has the avatar, whose model is in shared/avatars, and the audio stems."""
+    has the avatar, whose model is in shared/avatars, and the audio stems. With shapes, each
+    shot carries the shapes and textures blocks."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     listed = []
     for index, (name, scene, scene_id, frame_count, full) in enumerate(RECORDING_SHOTS):
         shot_folder = write_synthetic_shot(
-            folder / name, with_avatars=full, with_audio=full, frame_count=frame_count
+            folder / name, with_avatars=full, with_audio=full, frame_count=frame_count, with_shapes=with_shapes
         )
         manifest_path = shot_folder / "shot.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

@@ -7,10 +7,10 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - `mikanxr_blender/`: the extension, the folder that gets zipped
 	- `shot.py`: parses and validates a shot folder and a recording's `recording.json`. No `bpy`.
 	- `convert.py`: every conversion between Mikan and Blender. No `bpy`.
-	- `build_scene.py`: makes the camera, plate, meshes, avatars, sound strips, world and key light, into the context's scene or one given, and a recording's scenes
+	- `build_scene.py`: makes the camera, plate, meshes, avatars, shape planes, sound strips, world and key light, into the context's scene or one given, and a recording's scenes
 	- `compositor.py`: the default plate composite
 	- `operators.py`: File > Import > Mikan Shot and File > Import > Mikan Recording
-- `tests/`: `test_shot.py` (pytest), `blender_checks.py` (headless Blender), `synthetic_shot.py` (the fixture both use, with one avatar whose model is not a VRM and two audio stems that are real WAV files, and a recording of two version 2 shots sharing one mesh in `shared/meshes`)
+- `tests/`: `test_shot.py` (pytest), `blender_checks.py` (headless Blender), `synthetic_shot.py` (the fixture both use, with one avatar whose model is not a VRM and two audio stems that are real WAV files, a shapes and textures block behind `with_shapes` whose one real movie `blender_checks.py` writes, and a recording of two version 2 shots sharing one mesh in `shared/meshes`)
 
 ## Rules
 
@@ -21,6 +21,9 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - The VRM add-on (extension id `vrm`, VRM Add-on for Blender) is an optional dependency for avatars. It is reached only through its operator `bpy.ops.import_scene.vrm` and the RNA properties it registers, never by importing its modules. Its absence is detected with `"vrm" in dir(bpy.ops.import_scene)` and turns into a warning.
 - An avatar's model space is the recording client's (glTF axes, facing -Z). `convert.MODEL_TO_IMPORTED` is where the VRM add-on's import puts it in Blender, and the avatar keying reads every bone through it. Joint poses are relative to the avatar root, not the parent.
 - A change to anything that places the camera, a mesh, or the environment is not done until `tests/blender_checks.py` passes in headless Blender.
+- A shape's plane is built in the shape's own space from its size (`convert.quad_corners`), with no axis change, so its object matrix is `convert.shape_matrix_to_blender`: `MIKAN_TO_BLENDER @ transform`, the camera's composition. The conjugated `mesh_matrix_to_blender` is only for a glTF import, whose vertices the importer has already moved into Blender's axes.
+- A shape plane is a picture card: an emission of its texture movie at strength 1, seen by camera rays only, not a shadow catcher, and outside `report.mesh_roots` (it is in `report.shapes`). A texture movie's image user starts on `build_scene.PLATE_FIRST_FRAME`, the plate clip's `frame_start`, with no offset, so movie frame N shows on the scene frame of plate frame N. Each scene loads its own image, so a recording's scenes keep their own timing.
+- `shot.py` reports what it skips (an unknown shape kind, a shape naming an unlisted texture) in `Shot.warnings`, and `build_scene` copies them into the report.
 - A newer `mikan-shot` or `mikan-recording` version than the add-on knows is refused with a message, never read on a guess.
 - A member path resolves inside the shot folder, or, for a version 2 shot only, inside the `shared` folder beside it. `shot._path_in_folder` is the one place that rule lives.
 - A recording's shot is built into a scene of its own by `build_scene.build_scene(..., scene=, label=)`. The label, the shot folder's name, ends every datablock name the import gives, and an importer's names are relabelled the same way. An empty label leaves the single shot import's names as they were.
@@ -38,6 +41,9 @@ Guidance for Claude Code when working in this repository. MikanXR_Blender is a B
 - `world_to_camera_view` accounts for lens shift, sensor fit and pixel aspect, which is what makes it a fair reference for the reprojection check.
 - A pose bone that inherits rotation and scale and is not connected is posed as `T = T_parent parent_rest^-1 rest basis` in armature space. `blender_checks.py` holds `convert.avatar_bone_bases` to it on a hand-built armature.
 
+- An image loaded from an `.mp4` comes in with source `MOVIE`, and its `frame_duration` is the movie's frame count straight after the load. An image user maps a scene frame to a movie frame as a movie clip does: frame `frame_start` shows movie frame 1.
+- A shape plane seen by camera rays alone renders at alpha 1 under the transparent film, so the default composite lays it over the plate with no change to the compositor. Left visible to other rays it would shadow the catchers and light them, and the Shadow Catcher pass would carry both onto the plate.
+- A headless session writes an H.264 movie through a scene's sequencer: image strips, `image_settings.media_type = "VIDEO"`, `file_format = "FFMPEG"`, then `bpy.ops.render.render(animation=True, scene=name)`. Blender keeps a loaded movie open until it quits, so `blender_checks.py` lets its temporary folder fail to clean up.
 - In 5.1 a sequence editor holds its strips in `strips` and `strips_all`. `sequences` and `sequences_all` are gone. A sound strip comes from `strips.new_sound(name, filepath, channel, frame_start)`, and its extent is read from `left_handle`, `right_handle` and `duration`, since `frame_final_start`, `frame_final_end` and `frame_final_duration` are deprecated for 6.0. A new scene has no sequence editor until `scene.sequence_editor_create()`.
 - `new_sound` does not fail on a file that is missing or is not sound. It returns a strip one frame long whose `sound.samplerate` is 0 and whose `sound.channels` is `INVALID`. The import reads the sample rate to tell.
 - Blender 5.1 reads a 32 bit float WAV at 96 kHz and an RF64 WAV (checked with a small file that has the RF64 header, not one past 4 GB).

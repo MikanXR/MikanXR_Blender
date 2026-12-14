@@ -65,6 +65,30 @@ def mesh_matrix_to_blender(local_to_world):
     return matmul(matmul(MIKAN_TO_BLENDER, local_to_world), BLENDER_TO_MIKAN)
 
 
+def shape_matrix_to_blender(local_to_world):
+    """A Mikan shape transform as the world matrix of a mesh built in the shape's own space.
+
+    The import builds a shape's vertices from its size in the shape's local space, untouched
+    by any axis change, so a local point p must land at MIKAN_TO_BLENDER local_to_world p. That
+    is the camera's composition, not the conjugated one an imported mesh needs.
+    """
+    return matmul(MIKAN_TO_BLENDER, local_to_world)
+
+
+def quad_corners(width, height):
+    """A quad's four corners in its local space, counter-clockwise seen from local +Z, from
+    the bottom left, each with the image (u, v) it shows: u runs left to right and v bottom
+    to top, so the picture's top row is at local +Y and its left at local -X."""
+    x = width * 0.5
+    y = height * 0.5
+    return [
+        ((-x, -y, 0.0), (0.0, 0.0)),
+        ((x, -y, 0.0), (1.0, 0.0)),
+        ((x, y, 0.0), (1.0, 1.0)),
+        ((-x, y, 0.0), (0.0, 1.0)),
+    ]
+
+
 def lens_from_intrinsics(fx, image_width):
     """Focal length in millimetres for a camera whose sensor fit is horizontal."""
     return fx * SENSOR_WIDTH_MM / image_width

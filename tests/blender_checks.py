@@ -10,6 +10,7 @@ shot of the recording and check each scene. Exits non-zero on a failure.
 
 import dataclasses
 import re
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -312,9 +313,262 @@ def check_environment_orientation(scene, work_dir):
         check(mean[channel] > 0.5 and max(others) < 0.2, f"the environment's {label} is not where Mikan's world puts it")
 
 
+# The texture movie the synthetic shot's first texture plays. The picture's top half is red on
+# its first frame and magenta after, its bottom half green, and a band down its left is blue.
+TEXTURE_TOP_COLORS = [(1.0, 0.0, 0.0), (1.0, 0.0, 1.0)]
+TEXTURE_BOTTOM_COLOR = (0.0, 1.0, 0.0)
+TEXTURE_LEFT_COLOR = (0.0, 0.0, 1.0)
+TEXTURE_LEFT_BAND = 0.25
+
+
+def texture_color(frame_index, u, v):
+    """The synthetic texture movie's colour at an image (u, v), v up from the bottom row."""
+    if u < TEXTURE_LEFT_BAND:
+        return TEXTURE_LEFT_COLOR
+    if v >= 0.5:
+        return TEXTURE_TOP_COLORS[min(frame_index, 1)]
+    return TEXTURE_BOTTOM_COLOR
+
+
+def make_texture_movie(path, frame_count, rate):
+    """Writes an H.264 movie of the synthetic texture through Blender's own sequencer."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    width, height = synthetic_shot.TEXTURE_WIDTH, synthetic_shot.TEXTURE_HEIGHT
+    frames_dir = path.parent / f"{path.stem}_frames"
+    frames_dir.mkdir(exist_ok=True)
+    names = []
+    for index in range(frame_count):
+        image = bpy.data.images.new(f"texture frame {index}", width, height)
+        pixels = []
+        for row in range(height):
+            for column in range(width):
+                pixels.extend(texture_color(index, (column + 0.5) / width, (row + 0.5) / height) + (1.0,))
+        image.pixels = pixels
+        name = f"frame_{index:04d}.png"
+        image.filepath_raw = str(frames_dir / name)
+        image.file_format = "PNG"
+        image.save()
+        bpy.data.images.remove(image)
+        names.append(name)
+
+    scene = bpy.data.scenes.new("texture movie writer")
+    try:
+        render = scene.render
+        render.resolution_x, render.resolution_y, render.resolution_percentage = width, height, 100
+        render.fps, render.fps_base = convert.blender_frame_rate(rate)
+        scene.frame_start, scene.frame_end = 1, frame_count
+        scene.view_settings.view_transform = "Standard"
+        render.image_settings.media_type = "VIDEO"
+        render.image_settings.file_format = "FFMPEG"
+        render.ffmpeg.format = "MPEG4"
+        render.ffmpeg.codec = "H264"
+        render.ffmpeg.constant_rate_factor = "LOSSLESS"
+        render.use_file_extension = False
+        render.filepath = str(path)
+        strip = scene.sequence_editor_create().strips.new_image("frames", str(frames_dir / names[0]), 1, 1)
+        for name in names[1:]:
+            strip.elements.append(name)
+        bpy.ops.render.render(animation=True, scene=scene.name)
+    finally:
+        bpy.data.scenes.remove(scene)
+    shutil.rmtree(frames_dir)
+    check(path.is_file(), f"the texture movie {path.name} was not written")
+
+
+def write_texture_movies(folder, frame_count):
+    """The synthetic shot's first texture movie. The second stays missing."""
+    name, relative = synthetic_shot.TEXTURES[0]
+    make_texture_movie(Path(folder) / relative, frame_count, 1.0e6 / synthetic_shot.FRAME_PERIOD_US)
+    return {name}
+
+
+def material_picture(material):
+    """(emission, image texture) when the material is an emission fed by an image texture."""
+    output = next((n for n in material.node_tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if output is None or not output.inputs["Surface"].links:
+        return None, None
+    emission = output.inputs["Surface"].links[0].from_node
+    if emission.type != "EMISSION" or not emission.inputs["Color"].links:
+        return emission, None
+    picture = emission.inputs["Color"].links[0].from_node
+    return emission, picture if picture.type == "TEX_IMAGE" else None
+
+
+def check_shapes(scene, shot, report):
+    """Each quad is a plane of its size whose corners project where the shot's camera puts
+    them, carrying the UVs that put the picture's top at local +Y, and showing its texture
+    movie as an emission timed to the plate, or a dark surface without a picture."""
+    check(len(report.shapes) == len(shot.shapes), f"{scene.name}: expected {len(shot.shapes)} shapes, found {len(report.shapes)}")
+    for warning in shot.warnings:
+        check(warning in report.warnings, f"{scene.name}: the loader's warning '{warning}' was not reported")
+    mesh_objects = {obj for root in report.mesh_roots for obj in root.children_recursive}
+    textures = {texture.name: texture for texture in shot.textures}
+    with_movies = {texture.name for texture in shot.textures if texture.path.is_file()}
+    materials = {}
+    plate_rate = scene.render.fps / scene.render.fps_base
+    numbers = frame_numbers(shot, plate_rate)
+    sample_frames = sorted({0, shot.frame_count // 2, shot.frame_count - 1})
+    worst_world = 0.0
+    worst_pixel = 0.0
+    compared = 0
+
+    for shape, obj in zip(shot.shapes, report.shapes):
+        check(obj.type == "MESH" and scene.objects.get(obj.name) is obj, f"{scene.name}: {obj.name} is not a mesh of the scene")
+        check(any(c.name.startswith(build_scene.COLLECTION_NAME) for c in obj.users_collection), f"{obj.name} is not in the shot's collection")
+        check(not obj.is_shadow_catcher, f"{obj.name} is a shadow catcher")
+        check(obj not in mesh_objects and obj.parent is None, f"{obj.name} sits among the shot's meshes")
+        check(obj.visible_camera and not obj.visible_shadow and not obj.visible_diffuse, f"{obj.name} is not seen by the camera alone")
+
+        # The mesh: four corners at the size, each with its picture UV
+        corners = convert.quad_corners(shape.width, shape.height)
+        mesh = obj.data
+        check(len(mesh.vertices) == 4 and len(mesh.polygons) == 1, f"{obj.name} is not one quad")
+        uv_layer = mesh.uv_layers.active
+        for loop in mesh.loops:
+            position, uv = corners[loop.vertex_index]
+            check((mesh.vertices[loop.vertex_index].co - Vector(position)).length < 1.0e-6, f"{obj.name} has a corner off its size")
+            check((Vector(uv_layer.data[loop.index].uv) - Vector(uv)).length < 1.0e-6, f"{obj.name} has a corner with the wrong UV")
+
+        # Each corner lands at MIKAN_TO_BLENDER (transform corner), and projects through the
+        # Blender camera where the shot's pinhole camera puts it
+        transform = Matrix(shape.local_to_world)
+        world_points = []
+        for position, _ in corners:
+            world = obj.matrix_world @ Vector(position)
+            mikan = tuple(transform @ Vector(position))
+            worst_world = max(worst_world, (world - Vector(convert.point_to_blender(mikan))).length)
+            world_points.append((world, mikan))
+        for index in sample_frames:
+            frame = shot.frames[index]
+            camera = report.camera.evaluated_get(evaluated_at(scene, numbers[index]))
+            for world, mikan in world_points:
+                expected = convert.project_to_pixel(frame.camera_to_world, frame.fx, frame.fy, frame.cx, frame.cy, mikan)
+                if expected is None or not (0.0 <= expected[0] <= shot.image_width and 0.0 <= expected[1] <= shot.image_height):
+                    continue
+                view = world_to_camera_view(scene, camera, world)
+                found = (view.x * shot.image_width, (1.0 - view.y) * shot.image_height)
+                worst_pixel = max(worst_pixel, abs(found[0] - expected[0]), abs(found[1] - expected[1]))
+                compared += 1
+
+        # The material
+        check(len(mesh.materials) == 1, f"{obj.name} has {len(mesh.materials)} materials")
+        material = mesh.materials[0] if mesh.materials else None
+        if material is None:
+            continue
+        check(material.name != build_scene.CATCHER_MATERIAL_NAME, f"{obj.name} has the shadow catcher material")
+        check(not material.use_backface_culling, f"{obj.name} culls its back face")
+        texture = textures.get(shape.texture) if shape.texture is not None else None
+        if texture is not None and texture.name in with_movies:
+            emission, picture = material_picture(material)
+            check(picture is not None, f"{obj.name}: the material is not an emission fed by an image texture")
+            if picture is None:
+                continue
+            check(abs(emission.inputs["Strength"].default_value - 1.0) < 1.0e-6, f"{obj.name}: the emission strength is not 1")
+            image = picture.image
+            check(Path(bpy.path.abspath(image.filepath)).resolve() == texture.path, f"{obj.name} shows another movie")
+            check(image.source == "MOVIE", f"{obj.name}: the image is not a movie")
+            check(image.colorspace_settings.name == "sRGB", f"{obj.name}: the movie is not read as sRGB")
+            user = picture.image_user
+            check(user.frame_start == build_scene.PLATE_FIRST_FRAME, f"{obj.name}: the movie starts on frame {user.frame_start}")
+            check(user.frame_offset == 0 and not user.use_cyclic, f"{obj.name}: the movie is offset or cycles")
+            check(user.frame_duration == image.frame_duration, f"{obj.name}: the movie plays {user.frame_duration} of its {image.frame_duration} frames")
+            if image.frame_duration != texture.frame_count:
+                check(any(texture.path.name in w and "the shot says" in w for w in report.warnings), f"{obj.name}: the movie's length against the shot's was not reported")
+            check(user.use_auto_refresh, f"{obj.name}: the movie does not refresh with the frame")
+            uv_input = picture.inputs["Vector"].links
+            check(uv_input and uv_input[0].from_socket.name == "UV", f"{obj.name}: the picture is not read through the UVs")
+            # One material per texture, shared by the shapes that show it
+            check(materials.setdefault(texture.name, material) is material, f"{obj.name} does not share its texture's material")
+            print(f"shape {obj.name}: plays {image.name} from frame {user.frame_start} for {user.frame_duration} frames")
+        else:
+            check(material.name.startswith(build_scene.NO_PICTURE_MATERIAL_NAME), f"{obj.name} has a picture it should not")
+            if texture is None:
+                check(any(f"'{shape.name}' has no picture" in info for info in report.infos), f"{obj.name}: no info says it has no picture")
+            else:
+                check(any(f"'{shape.name}' is dark" in w and "missing" in w for w in report.warnings), f"{obj.name}: no warning says its movie is missing")
+
+    print(
+        f"shapes {scene.name}: {len(report.shapes)} planes, worst corner {worst_world:.2e} m, "
+        f"{compared} corner projections, worst error {worst_pixel:.4f} px"
+    )
+    check(compared > 0, f"{scene.name}: no shape corner was in the frame")
+    check(worst_world < 1.0e-5, f"{scene.name}: a shape corner is {worst_world:.2e} m off")
+    check(worst_pixel <= PIXEL_TOLERANCE, f"{scene.name}: shape corner reprojection error {worst_pixel:.3f} px exceeds {PIXEL_TOLERANCE} px")
+    return materials
+
+
+def check_shape_render(scene, shot, report, work_dir):
+    """Renders the first shape alone on two frames and reads its picture back: opaque, its top
+    at local +Y, its left band at local -X, and the movie's second frame on the scene's second."""
+    shape, obj = shot.shapes[0], report.shapes[0]
+    hidden = {other: other.hide_render for other in scene.objects}
+    for other in scene.objects:
+        other.hide_render = other is not obj and other is not scene.camera
+    render = scene.render
+    saved = (render.resolution_percentage, render.use_compositing, render.film_transparent, scene.cycles.samples)
+    render.resolution_percentage = 25
+    render.use_compositing = False
+    render.film_transparent = True
+    scene.cycles.samples = 4
+    scene.cycles.use_denoising = False
+    render.image_settings.media_type = "IMAGE"
+    render.image_settings.file_format = "OPEN_EXR"
+
+    # (local point as fractions of the size, image u, image v)
+    probes = [(0.15, 0.3, 0.65, 0.8), (0.15, -0.3, 0.65, 0.2), (-0.4, 0.0, 0.1, 0.5)]
+    try:
+        for frame_index in (0, 1):
+            number = build_scene.PLATE_FIRST_FRAME + frame_index
+            scene.frame_set(number)
+            path = Path(work_dir) / f"shape_{number}.exr"
+            render.filepath = str(path)
+            bpy.ops.render.render(write_still=True)
+            image = bpy.data.images.load(str(path))
+            width, height = image.size
+            pixels = image.pixels[:]
+            bpy.data.images.remove(image)
+            camera = scene.camera.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            for fx, fy, u, v in probes:
+                world = obj.matrix_world @ Vector((fx * shape.width, fy * shape.height, 0.0))
+                view = world_to_camera_view(scene, camera, world)
+                column, row = int(view.x * width), int(view.y * height)
+                offset = 4 * (row * width + column)
+                rgba = pixels[offset : offset + 4]
+                expected = texture_color(frame_index, u, v)
+                error = max(abs(a - b) for a, b in zip(rgba[:3], expected))
+                print(f"shape render frame {number} at uv ({u}, {v}): rgba {tuple(round(c, 3) for c in rgba)}, expected {expected}")
+                check(rgba[3] > 0.99, f"frame {number}: the shape is not opaque at uv ({u}, {v})")
+                check(error < 0.15, f"frame {number}: the shape shows {tuple(round(c, 3) for c in rgba[:3])} at uv ({u}, {v}), not {expected}")
+    finally:
+        for other, value in hidden.items():
+            other.hide_render = value
+        render.resolution_percentage, render.use_compositing, render.film_transparent, scene.cycles.samples = saved
+        scene.frame_set(1)
+
+
+def check_texture_frame_count_warnings(scene, shot):
+    """A movie whose frame count is not the shot's, nor the plate's, is reported."""
+    collection = bpy.data.collections.new("frame count check")
+    scene.collection.children.link(collection)
+    texture = dataclasses.replace(shot.textures[0], frame_count=shot.textures[0].frame_count + 3)
+    quad = dataclasses.replace(shot.shapes[0], name="frame count check")
+    report = build_scene.ImportReport()
+    build_scene.add_shapes(collection, dataclasses.replace(shot, textures=[texture], shapes=[quad]), 99, report)
+    for warning in report.warnings:
+        print(f"texture warning: {warning}")
+    check(any("the shot says it has" in w for w in report.warnings), "a movie of another length than the shot says gave no warning")
+    check(any("the plate has 99" in w for w in report.warnings), "a movie of another length than the plate gave no warning")
+    for obj in list(collection.objects):
+        material = obj.data.materials[0]
+        bpy.data.objects.remove(obj)
+        bpy.data.materials.remove(material)
+    bpy.data.collections.remove(collection)
+
+
 def check_imported_shot(scene, shot, report):
     """What every import is checked for: the camera, the frame range, the reprojection, the
-    avatars and the sound strips."""
+    avatars, the sound strips and the shapes."""
     check(report.scene is scene, f"the report of {shot.folder.name} names another scene")
     check(scene.camera is report.camera, f"{scene.name}: the scene camera is not the imported one")
     plate_rate = scene.render.fps / scene.render.fps_base
@@ -322,6 +576,9 @@ def check_imported_shot(scene, shot, report):
     check_reprojection(scene, shot, report)
     report_avatars(shot, report)
     check_sound_strips(scene, shot, report)
+    if shot.shapes:
+        return check_shapes(scene, shot, report)
+    return {}
 
 
 def print_report(report):
@@ -361,10 +618,14 @@ def check_recording(path):
     shots = [load_shot(entry.folder) for entry in recording.shots]
     check(shots, "the recording holds no shot")
     reports = build_scene.build_recording(bpy.context, shots)
+    images = []
     for shot, report in zip(shots, reports):
         print(f"shot {shot.folder.name}:")
         print_report(report)
-        check_imported_shot(report.scene, shot, report)
+        materials = check_imported_shot(report.scene, shot, report)
+        for material in materials.values():
+            images.append(material_picture(material)[1].image)
+    check(len(set(images)) == len(images), "two scenes share a texture movie's image, so they share its timing")
     check_recording_names(shots, reports)
     if bpy.context.window is not None and reports:
         check(bpy.context.window.scene is reports[0].scene, "the window does not show the first shot's scene")
@@ -372,7 +633,9 @@ def check_recording(path):
 
 
 def check_synthetic_recording(work_dir):
-    folder = synthetic_shot.write_synthetic_recording(Path(work_dir) / "recording")
+    folder = synthetic_shot.write_synthetic_recording(Path(work_dir) / "recording", with_shapes=True)
+    for name, _, _, frame_count, _ in synthetic_shot.RECORDING_SHOTS:
+        write_texture_movies(folder / name, frame_count)
     manifest = folder / RECORDING_MANIFEST_NAME
     names = [name for name, *_ in synthetic_shot.RECORDING_SHOTS]
 
@@ -417,17 +680,24 @@ def main():
     arguments = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     scene = bpy.context.scene
 
-    with tempfile.TemporaryDirectory(prefix="mikan_shot_checks_") as work_dir:
+    # Blender keeps the texture movies open, so the folder may outlive the run
+    with tempfile.TemporaryDirectory(prefix="mikan_shot_checks_", ignore_cleanup_errors=True) as work_dir:
         synthetic = not arguments
         if not synthetic and is_recording(Path(arguments[0])):
             check_recording(Path(arguments[0]))
         else:
-            folder = synthetic_shot.write_synthetic_shot(Path(work_dir) / "shot") if synthetic else Path(arguments[0])
+            if synthetic:
+                folder = synthetic_shot.write_synthetic_shot(Path(work_dir) / "shot", with_shapes=True)
+                write_texture_movies(folder, synthetic_shot.FRAME_COUNT)
+            else:
+                folder = Path(arguments[0])
             shot = load_shot(folder)
             report = build_scene.build_scene(bpy.context, shot)
             print_report(report)
             check_imported_shot(scene, shot, report)
             if synthetic:
+                check_shape_render(scene, shot, report, work_dir)
+                check_texture_frame_count_warnings(scene, shot)
                 check_unusable_stems_are_skipped(scene, shot, work_dir)
                 check_synthetic_mesh_placement(report)
                 check_avatar_keying(scene, shot)

@@ -10,6 +10,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 - A world lit by the take's lighting estimate
 - A sun lamp along the estimate's key light direction, switched off. Switch it on for a harder shadow than the estimate alone gives.
 - Each avatar the take recorded, imported from its VRM model and keyed on the frames of the take: the armature's position, its bones, and its shape keys
+- Each quad shape the scene drew as a plane that plays the shape's texture movie, such as a browser window shown on a panel in the room
 - Each audio stem the take recorded as a sound strip in the scene's sequencer, named by the stem's label, on a channel of its own, starting on the plate's first frame
 - A compositor that multiplies the plate by the Shadow Catcher pass and lays the render over it
 - Cycles with a transparent film, the Standard view transform so the plate keeps its colours, and the scene's resolution, frame rate and frame range set to the take's
@@ -76,6 +77,32 @@ A sound device runs on its own clock, so a stem drifts against the plate over a 
 
 The sound is in a render only when the output is a video with an audio codec. Set Output > Media Type to Video and choose a codec under Encoding > Audio, which starts at No Audio. An image sequence carries no sound. Render > Render Audio writes the mix alone.
 
+## Shapes
+
+A shot whose scene drew shapes carries a `shapes` block in its `shot.json`, and a `textures` block that lists the texture movies the shapes show. Each texture movie is a file in the shot folder, under the path its `file` names, with the plate's frame count and rate: movie frame N is what the texture showed on plate frame N.
+
+A texture has these members:
+
+- `name`: the name a shape uses to point at it
+- `file`: the movie, relative to the shot folder
+- `width`, `height`: the movie's size in pixels
+- `frame_count`: the movie's length in frames
+
+A shape has these members:
+
+- `name`: the name the plane takes
+- `kind`: `quad`. A shape of another kind is skipped with a warning.
+- `width`, `height`: the quad's size in meters
+- `double_sided`: whether the scene drew both faces. The plane always renders both.
+- `transform`: 16 numbers, row-major, from the shape's own space to the world. It does not carry the size.
+- `material`, `sampler`, `texture`: the material the scene drew it with, and the texture it showed. A shape without `texture` has no picture.
+
+A quad is the rectangle `width` by `height` in its own XY plane, centred on its origin and facing its +Z. The picture's top row is at its +Y, and the picture's left is at its -X when seen from +Z.
+
+The import makes one plane per quad, named after the shape, in the shot's collection. Its material is an emission of the texture movie at strength 1, so the plane shows the picture as it was, unlit. The movie plays one frame per scene frame from the frame that shows the plate's first frame, so it keeps time with the plate. Shapes that show the same texture share one material. A shape without a picture, or whose texture the shot does not list, gets a plain dark material. A shape whose movie is missing from the folder gets the dark material and a warning. A movie whose length is not the shot's or the plate's is reported with a warning.
+
+A plane is seen by the camera only. It casts no shadow and gives no light, so it does not darken or brighten the room through the Shadow Catcher pass, and the scene's character is not lit by it. To light the character from a screen, turn on the plane's ray visibility under Object Properties > Visibility. A plane is not a shadow catcher: it is opaque in the render, so the composite shows it over the plate, and a mesh in front of it hides it.
+
 ## Known limits
 
 - The lighting estimate is low frequency. It lights matte surfaces well and gives a glossy surface nothing to reflect.
@@ -83,6 +110,7 @@ The sound is in a render only when the output is a video with an audio codec. Se
 - The view transform is set to Standard. AgX or Filmic would grade the plate along with the render.
 - An audio stem's drift against the plate is reported and not corrected.
 - Only model stencils are exported. The per-frame occlusion matte is not.
+- Only quad shapes are imported. A texture movie is opaque, so a picture with transparent parts shows them as the movie's colour. A plane shows its picture as an emission and takes no light.
 - An avatar whose model the take does not hold is skipped with a warning. A client does not upload the model of a restricted avatar.
 - A VRM whose license asks for confirmation does not import from a script. Such an avatar is skipped with a warning.
 - Bones are matched to the track's joints by name, and shape keys to its morph targets by name. A joint or morph target with no match is left unkeyed, and the import says how many.
@@ -104,4 +132,4 @@ blender --background --factory-startup --python tests/blender_checks.py -- <shot
 blender --background --factory-startup --python tests/blender_checks.py -- <recording folder>/recording.json
 ```
 
-A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length. The synthetic recording has two shots of different lengths that share one mesh in `shared/meshes`. The first has the avatar, with its model in `shared/avatars`, and the audio stems.
+A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, and the checks hold each strip's start frame, channel, name and length. Its shapes include one of each case: a quad whose movie the checks write through Blender's own encoder, a second quad sharing that movie, one whose movie is missing, one without a picture, one naming a texture the shot does not list, and a shape of an unknown kind. The checks hold each plane's corners to the shot's camera as they hold the meshes, read the picture back from a render on two frames, and check the material's movie and its timing. The synthetic recording has two shots of different lengths that share one mesh in `shared/meshes`. The first has the avatar, with its model in `shared/avatars`, and the audio stems. Both carry the shapes, and the checks hold that each scene plays a movie image of its own, so each keeps its own timing.

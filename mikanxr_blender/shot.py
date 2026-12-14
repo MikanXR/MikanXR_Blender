@@ -119,6 +119,37 @@ class ShotAudio:
 
 
 @dataclass
+class ShotTexture:
+    """A texture movie: the picture a texture source showed, one movie frame per plate frame."""
+
+    name: str
+    # The movie file. The shot may name a file it does not hold.
+    path: Path
+    width: int
+    height: int
+    frame_count: int
+
+
+@dataclass
+class ShotShape:
+    """A shape the scene drew. A quad is the rectangle width by height in its local XY plane,
+    centred on the origin and facing local +Z. The picture's top row is at local +Y and its
+    left at local -X, seen from +Z."""
+
+    name: str
+    kind: str
+    width: float
+    height: float
+    double_sided: bool
+    # Shape local to Mikan world. It does not carry the size.
+    local_to_world: Matrix
+    material: str = ""
+    sampler: str = ""
+    # The name of one of the shot's textures, or None when the shape has no picture
+    texture: str | None = None
+
+
+@dataclass
 class Shot:
     folder: Path
     producer: str
@@ -135,6 +166,8 @@ class Shot:
     avatars: list = field(default_factory=list)
     # None when the take recorded no sound
     audio: ShotAudio | None = None
+    textures: list = field(default_factory=list)
+    shapes: list = field(default_factory=list)
     version: int = 1
     # Set when the shot is one of a recording's: the recording's id, the shot's place in it,
     # and the scene it recorded
@@ -142,6 +175,8 @@ class Shot:
     shot_index: int | None = None
     scene_name: str = ""
     scene_id: int | str | None = None
+    # What the user should know about parts of the shot the loader skipped
+    warnings: list = field(default_factory=list)
 
     @property
     def frame_count(self) -> int:
@@ -470,6 +505,98 @@ def stem_offset_ms(stem: AudioStem, time_us: int) -> float | None:
     return (frame / stem.sample_rate - time_us / 1.0e6) * 1000.0
 
 
+def _name_of(entry: dict, label: str) -> str:
+    name = entry.get("name")
+    if not isinstance(name, str) or not name:
+        raise ShotError(f"{label} has no valid 'name'.")
+    return name
+
+
+def _optional_string(entry: dict, key: str, label: str) -> str | None:
+    value = entry.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ShotError(f"{label} '{key}' is not a string.")
+    return value
+
+
+def _positive_number(entry: dict, key: str, label: str) -> float:
+    value = entry.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0.0:
+        raise ShotError(f"{label} has no valid '{key}'.")
+    return float(value)
+
+
+def load_textures(folder: Path, block, shared: Path | None = None) -> list:
+    """The texture movies shot.json's textures block names. A movie's file is not required to exist."""
+    if not isinstance(block, list):
+        raise ShotError(f"{MANIFEST_NAME} 'textures' is not a list.")
+    textures = []
+    for index, entry in enumerate(block):
+        label = f"{MANIFEST_NAME} texture {index}"
+        if not isinstance(entry, dict):
+            raise ShotError(f"{label} is malformed.")
+        name = _name_of(entry, label)
+        if any(texture.name == name for texture in textures):
+            raise ShotError(f"{MANIFEST_NAME} names the texture '{name}' more than once.")
+        textures.append(
+            ShotTexture(
+                name=name,
+                path=_path_in_folder(folder, entry.get("file", ""), MANIFEST_NAME, shared),
+                width=_positive_int(entry, "width", label),
+                height=_positive_int(entry, "height", label),
+                frame_count=_non_negative_int(entry, "frame_count", label),
+            )
+        )
+    return textures
+
+
+SHAPE_KINDS = ("quad",)
+
+
+def load_shapes(block, textures: list, warnings: list) -> list:
+    """The shapes shot.json's shapes block names that the add-on builds.
+
+    A shape of a kind it does not build is skipped, and a shape naming a texture the shot
+    does not list keeps no picture. Each adds a line to warnings.
+    """
+    if not isinstance(block, list):
+        raise ShotError(f"{MANIFEST_NAME} 'shapes' is not a list.")
+    texture_names = {texture.name for texture in textures}
+    shapes = []
+    for index, entry in enumerate(block):
+        label = f"{MANIFEST_NAME} shape {index}"
+        if not isinstance(entry, dict):
+            raise ShotError(f"{label} is malformed.")
+        name = _name_of(entry, label)
+        kind = entry.get("kind")
+        if kind not in SHAPE_KINDS:
+            warnings.append(f"The shape '{name}' is skipped: its kind {kind!r} is not one this add-on builds.")
+            continue
+        double_sided = entry.get("double_sided", False)
+        if not isinstance(double_sided, bool):
+            raise ShotError(f"{label} 'double_sided' is not true or false.")
+        texture = _optional_string(entry, "texture", label)
+        if texture is not None and texture not in texture_names:
+            warnings.append(
+                f"The shape '{name}' names the texture '{texture}', which the shot does not list, so it has no picture."
+            )
+            texture = None
+        shapes.append(
+            ShotShape(
+                name=name,
+                kind=kind,
+                width=_positive_number(entry, "width", label),
+                height=_positive_number(entry, "height", label),
+                double_sided=double_sided,
+                local_to_world=matrix_from_row_major(_require(entry, "transform", MANIFEST_NAME)),
+                material=_optional_string(entry, "material", label) or "",
+                sampler=_optional_string(entry, "sampler", label) or "",
+                texture=texture,
+            )
+        )
+    return shapes
+
+
 def _read_recording_keys(manifest: dict, shot: Shot):
     """The keys a shot written as part of a recording carries. Each is optional."""
     recording_id = manifest.get("recording", "")
@@ -575,6 +702,12 @@ def load_shot(path) -> Shot:
 
     if "audio" in manifest:
         shot.audio = load_audio(folder, manifest["audio"], shared)
+
+    if "textures" in manifest:
+        shot.textures = load_textures(folder, manifest["textures"], shared)
+
+    if "shapes" in manifest:
+        shot.shapes = load_shapes(manifest["shapes"], shot.textures, shot.warnings)
 
     return shot
 

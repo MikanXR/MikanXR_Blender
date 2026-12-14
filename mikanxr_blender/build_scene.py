@@ -12,6 +12,8 @@ from . import compositor, convert
 from .shot import (
     Shot,
     ShotAvatar,
+    ShotShape,
+    ShotTexture,
     avatar_records_by_frame,
     first_frame_showing,
     frame_numbers,
@@ -26,6 +28,14 @@ CAMERA_NAME = "Mikan Camera"
 WORLD_NAME = "Mikan Environment"
 CATCHER_MATERIAL_NAME = "Mikan Shadow Catcher"
 KEY_LIGHT_NAME = "Mikan Key Light"
+NO_PICTURE_MATERIAL_NAME = "Mikan Shape Without Picture"
+
+# The scene frame that shows the plate's first frame. A texture movie is timed from it too.
+PLATE_FIRST_FRAME = 1
+
+# A shape's plane is seen by the camera alone. Seen by other rays it would shadow and light the
+# catchers, and the Shadow Catcher pass would carry both onto the plate.
+SHAPE_HIDDEN_FROM_RAYS = ("visible_diffuse", "visible_glossy", "visible_transmission", "visible_volume_scatter", "visible_shadow")
 
 # Below this the estimate is close to uniform ambient and its key light direction means
 # nothing, so no lamp is made from it
@@ -41,6 +51,7 @@ class ImportReport:
         self.mesh_roots = []
         self.avatars = []
         self.sound_strips = []
+        self.shapes = []
         self.warnings = []
         self.infos = []
 
@@ -171,7 +182,7 @@ def _load_plate(shot: Shot, report: ImportReport, label: str):
         report.warn(f"The plate '{shot.plate_path.name}' could not be loaded: {error}")
         return None
     _relabel(clip, label)
-    clip.frame_start = 1
+    clip.frame_start = PLATE_FIRST_FRAME
     clip.frame_offset = 0
     return clip
 
@@ -510,6 +521,122 @@ def add_sound_strips(scene, shot: Shot, plate_rate: float, report: ImportReport,
         _report_stem_drift(shot, stem, report)
 
 
+def _no_picture_material(label: str):
+    """The plain dark surface of a shape that has no picture to show."""
+    name = _name(NO_PICTURE_MATERIAL_NAME, label)
+    material = bpy.data.materials.get(name)
+    if material is None:
+        material = bpy.data.materials.new(name)
+        shader = next((n for n in material.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if shader is not None:
+            shader.inputs["Base Color"].default_value = (0.02, 0.02, 0.02, 1.0)
+            shader.inputs["Roughness"].default_value = 1.0
+        material.diffuse_color = (0.02, 0.02, 0.02, 1.0)
+    return material
+
+
+def _picture_material(texture: ShotTexture, plate_frame_count: int, report: ImportReport, label: str):
+    """An emission of the texture's movie, played one movie frame per plate frame from the
+    scene frame that shows the plate's first frame. None, with the reason, when the movie
+    cannot be loaded."""
+    if not texture.path.is_file():
+        return None, f"its texture movie '{texture.path.name}' is missing from the shot folder"
+    try:
+        image = bpy.data.images.load(str(texture.path), check_existing=False)
+    except RuntimeError as error:
+        return None, f"its texture movie '{texture.path.name}' could not be loaded: {error}"
+    _relabel(image, label)
+    image.source = "MOVIE"
+    # The pictures are opaque and sRGB encoded
+    image.colorspace_settings.name = "sRGB"
+    image.alpha_mode = "NONE"
+
+    frame_count = image.frame_duration if image.frame_duration > 1 else texture.frame_count
+    if image.frame_duration > 1:
+        if texture.frame_count and image.frame_duration != texture.frame_count:
+            report.warn(
+                f"The texture movie '{texture.path.name}' has {image.frame_duration} frames, and the shot says it has "
+                f"{texture.frame_count}."
+            )
+        if plate_frame_count and image.frame_duration != plate_frame_count:
+            report.warn(
+                f"The texture movie '{texture.path.name}' has {image.frame_duration} frames and the plate has "
+                f"{plate_frame_count}, so its pictures may not line up with the plate's."
+            )
+
+    material = bpy.data.materials.new(_name(texture.name, label))
+    material.use_backface_culling = False
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    nodes.clear()
+
+    coordinates = nodes.new("ShaderNodeTexCoord")
+    coordinates.location = (-700, 0)
+    picture = nodes.new("ShaderNodeTexImage")
+    picture.location = (-500, 0)
+    picture.image = image
+    picture.interpolation = "Linear"
+    picture.extension = "EXTEND"
+    # Movie frame N goes with plate frame N, and the plate's first frame is on PLATE_FIRST_FRAME
+    picture.image_user.frame_start = PLATE_FIRST_FRAME
+    picture.image_user.frame_offset = 0
+    picture.image_user.frame_duration = max(1, frame_count)
+    picture.image_user.use_cyclic = False
+    picture.image_user.use_auto_refresh = True
+    emission = nodes.new("ShaderNodeEmission")
+    emission.location = (-200, 0)
+    emission.inputs["Strength"].default_value = 1.0
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.location = (100, 0)
+
+    links.new(coordinates.outputs["UV"], picture.inputs["Vector"])
+    links.new(picture.outputs["Color"], emission.inputs["Color"])
+    links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    return material, ""
+
+
+def _quad_mesh(shape: ShotShape, name: str):
+    """A quad's plane in the shape's own space, with the UVs that put the picture on it."""
+    corners = convert.quad_corners(shape.width, shape.height)
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([position for position, _ in corners], [], [(0, 1, 2, 3)])
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    for loop in mesh.loops:
+        uv_layer.data[loop.index].uv = corners[loop.vertex_index][1]
+    mesh.update()
+    return mesh
+
+
+def add_shapes(collection, shot: Shot, plate_frame_count: int, report: ImportReport, label: str = ""):
+    """A plane per quad shape, showing its texture movie as an emission.
+
+    A plane is a picture card and nothing more: it is not a shadow catcher, it is seen only by
+    the camera, so it neither shadows nor lights the catchers whose pass darkens the plate,
+    and it renders both faces. Each texture gets one material, which every shape naming it shares.
+    """
+    textures = {texture.name: texture for texture in shot.textures}
+    materials = {}
+    for shape in shot.shapes:
+        name = _name(shape.name, label)
+        obj = bpy.data.objects.new(name, _quad_mesh(shape, name))
+        collection.objects.link(obj)
+        obj.matrix_world = Matrix(convert.shape_matrix_to_blender(shape.local_to_world))
+        for visibility in SHAPE_HIDDEN_FROM_RAYS:
+            setattr(obj, visibility, False)
+
+        material = None
+        if shape.texture is None:
+            report.info(f"The shape '{shape.name}' has no picture, so it is dark.")
+        else:
+            if shape.texture not in materials:
+                materials[shape.texture] = _picture_material(textures[shape.texture], plate_frame_count, report, label)
+            material, reason = materials[shape.texture]
+            if material is None:
+                report.warn(f"The shape '{shape.name}' is dark: {reason}.")
+        obj.data.materials.append(material if material is not None else _no_picture_material(label))
+        report.shapes.append(obj)
+
+
 def _build_world(scene, shot: Shot, label: str):
     if shot.environment is None:
         return None
@@ -592,6 +719,7 @@ def build_scene(context, shot: Shot, with_compositor: bool = True, scene=None, l
 def _build(context, scene, shot: Shot, with_compositor: bool, label: str) -> ImportReport:
     report = ImportReport()
     report.scene = scene
+    report.warnings.extend(shot.warnings)
     collection = _ensure_collection(scene, _name(COLLECTION_NAME, label))
 
     # The plate comes first: which scene frame shows which plate frame depends on the rate
@@ -605,6 +733,7 @@ def _build(context, scene, shot: Shot, with_compositor: bool, label: str) -> Imp
     _import_meshes(context, collection, shot, report, label)
     _import_avatars(context, collection, shot, plate_rate, report, label)
     add_sound_strips(scene, shot, plate_rate, report, label)
+    add_shapes(collection, shot, clip.frame_duration if clip is not None else 0, report, label)
     if _build_world(scene, shot, label) is None:
         report.warn("The shot carries no lighting, so the world is unchanged. Light the scene by hand.")
     _build_key_light(collection, shot, label)
