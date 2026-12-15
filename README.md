@@ -20,7 +20,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 - Each shape, stencil, occlusion mesh, spot light and pixel grid that moved during the shot keyed on every frame of the take: position, rotation and scale, described under [Transform tracks](#transform-tracks)
 - Each audio stem the take recorded as a sound strip in the scene's sequencer, named by the stem's label, on a channel of its own, starting on the plate's first frame, with a stem that drifts against the plate resampled to stay with the picture
 - A compositor that multiplies the plate by the Shadow Catcher pass and lays the render over it
-- For a shot with an occlusion matte, a second view layer and a compositor branch that correct the occlusion meshes' outlines on every frame, described under [Occlusion matte](#occlusion-matte)
+- For a shot with an occlusion matte, a second view layer and a compositor branch that correct the outlines of the occlusion meshes that held still, on every frame, described under [Occlusion matte](#occlusion-matte)
 - Cycles with a transparent film, the Standard view transform so the plate keeps its colours, and the scene's resolution, frame rate and frame range set to the take's
 
 ## Requirements
@@ -230,19 +230,21 @@ Plate frame N has the label image `<folder>/<pattern>` with N in the pattern, fr
 
 `band_px` is how far from a mesh's outline, in plate pixels, a label may differ from keep.
 
+The matte covers the occlusion meshes that held still during the shot, since those stand for real objects and the plate shows the objects' edges. A quad or box stencil stands for a virtual object, and so does a mesh that moved, one with a [transform track](#transform-tracks). Their edges match nothing in the plate, so they are outside the matte, and they hide and catch shadows as they do in a shot without one.
+
 With the import option Occlusion Matte on, which it is by default, and Composite Over Plate on, the import applies the labels in the compositor:
 
-- The occlusion meshes go into a collection of their own inside the shot's, `Mikan Shot Meshes`. The import does this for every shot with meshes.
-- The scene gets a second view layer, `Mikan Matte`, in which that collection is indirect only: the meshes still shade and shadow the scene, and they neither hide what is behind them nor catch a shadow.
+- The occlusion meshes that held still go into a collection of their own inside the shot's, `Mikan Shot Meshes`. The import does this for every shot with such a mesh. A mesh that moved is in the shot's collection, with the quad and box stencils.
+- The scene gets a second view layer, `Mikan Matte`, in which that collection is indirect only: its meshes still shade and shadow the scene, and they neither hide what is behind them nor catch a shadow. The stencils and the meshes that moved hide and catch in both view layers.
 - Where a label is removed, the composite takes the render and its shadow pass from that layer. What the mesh hid shows, and the shadow the mesh caught is not laid on the plate.
-- Where a label is added, the composite cuts the render, so the plate shows, wherever the render is behind the real object. The shot does not hold the object's depth, so the import takes it as MikanXR does: the depth of the nearest occlusion mesh within `band_px` of the pixel, which is the mesh whose outline the label moved. A render nearer to the camera than that stays.
+- Where a label is added, the composite cuts the render, so the plate shows, wherever the render is behind the real object. The shot does not hold the object's depth, so the import takes it as MikanXR does: the depth of the nearest occlusion mesh that held still within `band_px` of the pixel, which is the mesh whose outline the label moved. A render nearer to the camera than that stays.
 - Everywhere else the composite is the one without the matte.
 
 The labels follow the plate: each scene frame reads the labels of the plate frame it shows.
 
 The second view layer renders the scene's own objects a second time, so a render can take up to twice as long. On one take with little in the scene a frame took a tenth longer. Switch Occlusion Matte off in the import to leave the matte out: the scene then has one view layer and the plain composite.
 
-A matte with an image missing, or an image of another size than the member gives, is skipped with a warning. A shot without meshes has nothing for a matte to correct, and its matte is left out with a warning.
+A matte with an image missing, or an image of another size than the member gives, is skipped with a warning. A shot without meshes, or whose meshes all moved, has nothing for a matte to correct, and its matte is left out with a warning.
 
 What the matte does not do:
 
@@ -251,7 +253,6 @@ What the matte does not do:
 - The nearest mesh within the band can be another surface than the object, such as a desk before it. A render between the two is then cut inside the added pixels, as it is in MikanXR.
 - The band is counted in pixels of a render at 100 percent. At a lower resolution percentage the import looks for the nearest mesh in a wider band than the labels were made with.
 - The labels are hard, one per plate pixel. With depth of field on, Cycles blurs the edge at which a mesh hides the render, and the corrected edge stays sharp.
-- The matte is built against the occlusion meshes only. A quad or box stencil's outline is not corrected.
 
 ## Lights
 
@@ -444,7 +445,7 @@ For any shot, each item with a transform track must be keyed on every scene fram
 
 The toon material is checked without the VRM add-on, from a description written by hand. A sphere under one spot light must show the base colour where the light is inside the ramp and the shade colour past it, each at the value the light's strength predicts, and one colour all over under a uniform world with the light off. A plane holds the alpha modes, the single sided case and the emission. The rule for a model's material copies is held on materials made by hand.
 
-The synthetic checks render a shot with a matte through its composite, with the matte and without, on two plate frames whose labels differ. A card under the table mesh must show inside the removed rectangle and nowhere else on the table, the plate must show inside the added rectangle where the card is without the matte, a card nearer than the mesh must stay inside the added rectangle, and outside the two rectangles the two composites must be the same. Under a shade, the mesh's shadow must be on the plate beside the removed rectangle and not inside it. For any shot with a matte, the labels of every scene frame must be those of the plate frame in view.
+The synthetic checks render a shot with a matte through its composite, with the matte and without, on two plate frames whose labels differ. A card under the table mesh must show inside the removed rectangle and nowhere else on the table, the plate must show inside the added rectangle where the card is without the matte, a card nearer than the mesh must stay inside the added rectangle, and outside the two rectangles the two composites must be the same. Under a shade, the mesh's shadow must be on the plate beside the removed rectangle and not inside it. For any shot with a matte, the labels of every scene frame must be those of the plate frame in view. For any shot, the meshes that held still must be in the meshes' collection and those that moved in the shot's. The synthetic checks import a shot with a matte, one mesh that moved and one that did not, of which the still one alone must be the matte's, and a shot whose only mesh moved, which must get the warning and no second view layer.
 
 `--factory-startup` leaves the VRM add-on off, so a shot or recording with avatars imports without them. To check the avatars of a real take, toon materials included, enable the VRM add-on in Blender and run the check without the flag:
 

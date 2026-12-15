@@ -11,6 +11,7 @@ With a matte, the shot carries the matte member and a label image per frame, wit
 and one added rectangle that move from frame to frame.
 With motion, the shot carries a tracks.bin and a track on its mesh and on some of each kind of
 content it has, and its lens member, when it has one, carries keys.
+With a still mesh, the shot carries a second mesh, which no motion moves.
 """
 
 from __future__ import annotations
@@ -834,6 +835,8 @@ TRACKS_FILE = "tracks.bin"
 # (variant, with scale): the variant sets the motion apart from the others', and with scale
 # the item also changes size along its axes from frame to frame.
 MOVING_MESHES = {"Table": (0, False)}
+# The second mesh of a shot with a still mesh
+STILL_MESH = "Shelf"
 MOVING_SHAPES = {
     "SHP_TierList": (1, True),
     "SHP_Character": (2, False),
@@ -896,6 +899,7 @@ def write_synthetic_shot(
     with_content=False,
     with_matte=False,
     with_motion=False,
+    with_still_mesh=False,
 ) -> Path:
     folder = Path(folder)
     # The bytes of tracks.bin, which each moving entry's track is appended to
@@ -951,6 +955,14 @@ def write_synthetic_shot(
             }
         ],
     }
+
+    if with_still_mesh:
+        # The table's file again, a meter up
+        shelf = mesh_local_to_world()
+        shelf[1][3] += 1.0
+        manifest["meshes"].append(
+            {"name": STILL_MESH, "file": "meshes/table.glb", "transform": _flatten(shelf), "client_holdout": True}
+        )
 
     if with_lens:
         manifest["lens"] = dict(LENS)

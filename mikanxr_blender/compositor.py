@@ -8,8 +8,8 @@ import bpy
 
 NODE_GROUP_NAME = "Mikan Plate Composite"
 
-# The object index of the shot's occlusion meshes, which the matte branch tells them by in
-# the Object Index pass
+# The object index of the occlusion meshes the matte corrects, those that held still, which
+# the matte branch tells them by in the Object Index pass
 MESH_PASS_INDEX = 7411
 
 # A label is 0 where removed, 128 of 255 where kept and 255 where added. The masks are cut
@@ -31,7 +31,8 @@ class Matte:
 
     # The label images, an image sequence whose file number is the plate frame
     image: object
-    # The name of the scene's view layer in which the occlusion meshes neither hide nor catch
+    # The name of the scene's view layer in which the meshes the matte corrects neither hide
+    # nor catch
     layer_name: str
     # The plate frame whose labels each scene frame shows, from frame 1
     plate_frames: list
@@ -66,7 +67,8 @@ def _add_matte_branch(group, scene, render, matte: Matte):
     applied, as (image socket, shadow socket).
 
     Where a label is removed, the picture and the shadow come from the view layer without the
-    occlusion meshes, so what the mesh hid shows and the shadow the mesh caught is gone.
+    occlusion meshes that held still, so what the mesh hid shows and the shadow the mesh
+    caught is gone. A mesh that moved hides and catches in both layers, as a stencil does.
 
     Where a label is added, the real object covers the pixel though no mesh does, and the
     picture is cut where it stands behind that object. The object's depth is not in the shot,

@@ -3711,13 +3711,23 @@ def compositor_node(group, label):
 
 
 def check_matte(scene, shot, report):
-    """What an import with a matte sets up: the meshes in a collection of their own, a second
-    view layer that has them indirect only, and the label images read on each scene frame at
-    the plate frame in view. An import without one has the first view layer alone."""
+    """What an import with a matte sets up: the meshes that held still in a collection of their
+    own, a second view layer that has them indirect only, and the label images read on each
+    scene frame at the plate frame in view. An import without one has the first view layer
+    alone. A mesh that moved is in the shot's collection, matte or not, as a stencil is."""
+    still, moved = set(), set()
+    for mesh in shot.meshes:
+        root = root_named(report.mesh_roots, mesh.name)
+        if root is not None:
+            (still if mesh.track is None else moved).update([root, *root.children_recursive])
+    shot_collection = report.camera.users_collection[0]
+    check((report.mesh_collection is not None) == any(mesh.track is None for mesh in shot.meshes), f"{scene.name}: the meshes' collection is there without a still mesh, or missing with one")
     if report.mesh_collection is not None:
-        expected = {obj for root in report.mesh_roots for obj in [root, *root.children_recursive]}
-        check(set(report.mesh_collection.all_objects) == expected, f"{scene.name}: the meshes' collection holds other objects than the meshes")
-        check(not any(obj in expected for obj in report.stencils), f"{scene.name}: a stencil is among the occlusion meshes")
+        check(set(report.mesh_collection.all_objects) == still, f"{scene.name}: the meshes' collection holds other objects than the meshes that held still")
+        check(not any(obj in still for obj in report.stencils), f"{scene.name}: a stencil is among the occlusion meshes")
+        check(report.mesh_collection.name in shot_collection.children, f"{scene.name}: the meshes' collection is not in the shot's")
+    for obj in [*moved, *report.stencils]:
+        check(list(obj.users_collection) == [shot_collection], f"{obj.name} moved or is a stencil, and is not in the shot's collection alone")
     if report.matte_layer is None:
         check(len(scene.view_layers) == 1, f"{scene.name}: there is a second view layer with no matte applied")
         return
@@ -4014,6 +4024,49 @@ def check_matte_composite(work_dir):
         check("with_matte" in operator.__annotations__, f"{operator.bl_idname} has no setting to leave the matte out")
 
 
+def check_matte_of_moved_meshes(work_dir):
+    """A mesh that moved during a shot with a matte hides and catches in both view layers, as a
+    stencil does, and only the mesh that held still is the matte's. A shot whose only mesh
+    moved has nothing for its matte to correct."""
+    rate = 1.0e6 / synthetic_shot.FRAME_PERIOD_US
+    for name, with_still_mesh in (("moved and still", True), ("all moved", False)):
+        folder = synthetic_shot.write_synthetic_shot(
+            Path(work_dir) / f"matte {name}", with_avatars=False, with_audio=False,
+            with_matte=True, with_motion=True, with_still_mesh=with_still_mesh,
+        )
+        make_texture_movie(folder / "plate.mp4", synthetic_shot.FRAME_COUNT, rate, color_at=lambda index, u, v: MATTE_PLATE_COLOR)
+        shot = load_shot(folder)
+        check(shot.matte is not None, f"matte, {name}: the labels were not loaded: {shot.warnings}")
+        scene = bpy.data.scenes.new(f"matte {name}")
+        report = build_scene.build_scene(bpy.context, shot, scene=scene, label=f"matte {name}")
+        check_matte(scene, shot, report)
+        check_tracks(scene, shot, report)
+
+        def mesh_objects(mesh_name):
+            root = root_named(report.mesh_roots, mesh_name)
+            found = [obj for obj in root.children_recursive if obj.type == "MESH"] if root is not None else []
+            check(found, f"matte, {name}: the mesh '{mesh_name}' was not imported")
+            return found
+
+        table = mesh_objects("Table")
+        check(all(obj.pass_index == 0 for obj in table), f"matte, {name}: the mesh that moved has the matte's object index")
+        check(all(obj.is_shadow_catcher for obj in table), f"matte, {name}: the mesh that moved is not a shadow catcher")
+        refused = [warning for warning in report.warnings if "occlusion matte is not applied" in warning]
+        if with_still_mesh:
+            shelf = mesh_objects(synthetic_shot.STILL_MESH)
+            check(report.matte_layer is not None and not refused, f"matte, {name}: the matte is not applied: {refused}")
+            check(all(obj.pass_index == compositor.MESH_PASS_INDEX for obj in shelf), f"matte, {name}: the still mesh lacks the matte's object index")
+            check(report.mesh_collection is not None and all(obj.name in report.mesh_collection.objects for obj in shelf), f"matte, {name}: the still mesh is not in the meshes' collection")
+            check(report.mesh_collection is not None and not any(obj.name in report.mesh_collection.all_objects for obj in table), f"matte, {name}: the mesh that moved is in the meshes' collection")
+        else:
+            check(report.mesh_collection is None and report.matte_layer is None, f"matte, {name}: the matte is applied with no still mesh")
+            check(len(refused) == 1 and "no occlusion mesh that held still" in refused[0], f"matte, {name}: the report does not say why the matte is not applied: {report.warnings}")
+            check(compositor_node(scene.compositing_node_group, "Matte Labels") is None, f"matte, {name}: the composite reads the labels")
+        print(f"matte, {name}: {len(scene.view_layers)} view layer(s), {len(table)} moved mesh object(s) in '{table[0].users_collection[0].name if table else None}'")
+        bpy.data.scenes.remove(scene)
+        bpy.data.orphans_purge(do_recursive=True)
+
+
 def check_imported_shot(scene, shot, report):
     """What every import is checked for: the camera, the frame range, the reprojection, the
     depth of field, the transform tracks, the avatars, the sound strips, the lights, the matte, the shapes and the surfaces. Returns the texture
@@ -4237,6 +4290,7 @@ def main():
                 check_stencil_render(shot, work_dir)
                 check_pixel_grid_render(shot, report, work_dir)
                 check_matte_composite(work_dir)
+                check_matte_of_moved_meshes(work_dir)
                 check_shape_render(scene, shot, report, work_dir)
                 check_synthetic_surfaces(scene, shot, report)
                 check_surface_render(shot, work_dir)

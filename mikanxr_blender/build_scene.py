@@ -37,9 +37,10 @@ from .shot import (
 )
 
 COLLECTION_NAME = "Mikan Shot"
-# The occlusion meshes' own collection, inside the shot's, so a view layer can treat them apart
+# The collection of the occlusion meshes that held still, inside the shot's, so the matte's
+# view layer can treat them apart
 MESH_COLLECTION_NAME = "Mikan Shot Meshes"
-# The view layer in which the occlusion meshes neither hide nor catch, for the matte's removed pixels
+# The view layer in which those meshes neither hide nor catch, for the matte's removed pixels
 MATTE_LAYER_NAME = "Mikan Matte"
 MATTE_IMAGE_NAME = "Mikan Matte Labels"
 CAMERA_NAME = "Mikan Camera"
@@ -93,7 +94,7 @@ class ImportReport:
         self.plate_rate = 0.0
         self.camera = None
         self.mesh_roots = []
-        # The collection the occlusion meshes are in, None for a shot without one
+        # The collection of the occlusion meshes that held still, None for a shot without one
         self.mesh_collection = None
         # The view layer the matte's removed pixels are rendered in, None when no matte is applied
         self.matte_layer = None
@@ -453,12 +454,15 @@ def _import_gltf(collection, path, name: str, local_to_world, label: str):
 
 def _import_meshes(context, collection, shot: Shot, report: ImportReport, label: str, plate_rate: float = 0.0):
     material = None
-    if shot.meshes:
+    if any(mesh.track is None for mesh in shot.meshes):
         # A collection of their own inside the shot's, which the matte's view layer sets apart
         report.mesh_collection = bpy.data.collections.new(_name(MESH_COLLECTION_NAME, label))
         collection.children.link(report.mesh_collection)
     for mesh in shot.meshes:
-        root, imported = _import_gltf(report.mesh_collection, mesh.path, mesh.name, mesh.local_to_world, label)
+        # A real object's stand-in holds still. A mesh that moved is virtual and has no outline
+        # in the plate, so the matte is not built against it, and it goes where the stencils do.
+        owner = report.mesh_collection if mesh.track is None else collection
+        root, imported = _import_gltf(owner, mesh.path, mesh.name, mesh.local_to_world, label)
         if root is None:
             report.warn(f"The mesh '{mesh.name}' {imported}.")
             continue
@@ -468,8 +472,7 @@ def _import_meshes(context, collection, shot: Shot, report: ImportReport, label:
 
         for obj in imported:
             if obj.type == "MESH":
-                # The stand-in for the real surface: it takes the shadows the character
-                # casts, and it hides what stands behind it
+                # It takes the shadows the character casts, and it hides what stands behind it
                 obj.is_shadow_catcher = True
                 obj.data.materials.clear()
                 obj.data.materials.append(material)
@@ -490,12 +493,13 @@ def _import_meshes(context, collection, shot: Shot, report: ImportReport, label:
 def _add_matte(scene, shot: Shot, plate_rate: float, report: ImportReport, label: str):
     """What the composite's matte branch needs, or None with a line in the report when the
     labels cannot be loaded: the label images as a sequence, and a second view layer in which
-    the occlusion meshes neither hide what is behind them nor catch a shadow.
+    the occlusion meshes that held still neither hide what is behind them nor catch a shadow.
 
     The meshes' collection is indirect only in that layer. They still shade and shadow the
     rest as in the first layer, so a pixel of either layer is lit alike and the two join
-    without a seam. The quad and box stencils are not in the collection, and hide and catch in
-    both layers, since the matte is built against the meshes alone.
+    without a seam. The quad and box stencils and the meshes that moved are not in the
+    collection, and hide and catch in both layers: they are virtual, so the plate shows no
+    outline of theirs and the matte is not built against them.
     """
     matte = shot.matte
     try:
@@ -2104,7 +2108,9 @@ def _build(
         if shot.matte is not None and not with_matte:
             report.info("The shot has an occlusion matte, which this import leaves out.")
         elif shot.matte is not None and report.mesh_collection is None:
-            report.warn("The occlusion matte is not applied: the shot has no occlusion mesh for it to correct.")
+            report.warn(
+                "The occlusion matte is not applied: the shot has no occlusion mesh that held still for it to correct."
+            )
         elif shot.matte is not None:
             matte = _add_matte(scene, shot, plate_rate, report, label)
         compositor.build_plate_composite(scene, clip, _name(compositor.NODE_GROUP_NAME, label), matte)
