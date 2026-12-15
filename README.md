@@ -5,7 +5,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 ## What an import makes
 
 - A camera keyed on every frame of the take: position, rotation, focal length and lens shift
-- The camera's depth of field, when the scene's camera blurred by depth: its focus distance, and an f-stop keyed with the focal length, described under [Depth of field](#depth-of-field)
+- The camera's depth of field, when the scene's camera blurred by depth: its focus distance, and an f-stop keyed with the focal length, both following a focus pull or an aperture change during the shot, described under [Depth of field](#depth-of-field)
 - The take's video as the camera's background and as the plate in the compositor
 - The take's occlusion meshes as shadow catchers, so they take the character's shadow and hide whatever stands behind them
 - A world lit by the take's lighting estimate
@@ -17,6 +17,7 @@ A Blender add-on that builds a ready-to-render scene from a shot exported by the
 - Each quad and box stencil of the scene as a shadow catcher, as the occlusion meshes are
 - Each DMX spot light of the scene's stage as a spot light, with its colour and power keyed on the frames they changed
 - Each DMX pixel grid of the stage as a panel of one glowing face per pixel, which shows the colours the grid had on each frame and lights the scene with them
+- Each shape, stencil, occlusion mesh, spot light and pixel grid that moved during the shot keyed on every frame of the take: position, rotation and scale, described under [Transform tracks](#transform-tracks)
 - Each audio stem the take recorded as a sound strip in the scene's sequencer, named by the stem's label, on a channel of its own, starting on the plate's first frame, with a stem that drifts against the plate resampled to stay with the picture
 - A compositor that multiplies the plate by the Shadow Catcher pass and lays the render over it
 - For a shot with an occlusion matte, a second view layer and a compositor branch that correct the occlusion meshes' outlines on every frame, described under [Occlusion matte](#occlusion-matte)
@@ -70,6 +71,8 @@ A shot in a recording is `mikan-shot` version 2. It carries every key of version
 ## Depth of field
 
 A shot whose camera blurred by depth carries a `lens` member in its `shot.json`, with `focus_distance`, the meters from the camera along its view to the plane in focus, and `aperture_diameter_mm`, the diameter of the lens's entrance pupil. An aperture of 0, or a shot without the member, leaves depth of field off. With an open aperture the import turns the camera's depth of field on at that focus distance, keys its f-stop on every frame as the focal length over the aperture's diameter, and says so in the import's report.
+
+A lens that changed during the shot also carries `keys`, a list of `[plate frame, focus_distance, aperture_diameter_mm]`, with a key on frame 0 and on each frame either value changed. A key holds until the next one, and `focus_distance` and `aperture_diameter_mm` are then the first frame's values. The import gives each scene frame the focus distance and the aperture of the latest key on or before the plate frame that scene frame shows, so the focus distance is keyed on every frame too, and the f-stop is the focal length over that frame's aperture. A frame whose aperture is 0 has depth of field keyed off, and depth of field is on for the shot when any frame's aperture is open. A lens without `keys` imports as before. A key that is not three numbers, with a focus distance above 0 and an aperture of 0 or more, on frames in rising order from frame 0, is refused.
 
 The f-stop blurs each depth by the same number of pixels as MikanXR's live depth of field. The import expresses the focal length against a nominal 36 mm sensor, so the f-stop shown in Blender is the real lens's f-number only when the real sensor is 36 mm wide too.
 
@@ -329,6 +332,33 @@ A lit pixel is far brighter than white in the render, so it clips. That is the l
 
 A grid whose image is missing, is not a PNG, or is not `columns * rows` wide is skipped with a warning. An image with fewer rows than the shot has frames shows its last row on the frames past it, with a warning.
 
+## Transform tracks
+
+A shot in which something moved carries a `tracks.bin` and names it under the `tracks` key of its `shot.json`:
+
+```
+"tracks": {"file": "tracks.bin", "frame_count": 217}
+```
+
+The file is little endian with no header. A track is `frame_count` records of 16 32-bit floats, a row-major matrix with the meaning of the item's `transform`, and record N goes with plate frame N. An item that moved has a `track` member beside its `transform`, with the byte offset of its track in the file:
+
+```
+"track": {"offset": 13888}
+```
+
+These entries may carry one:
+
+- an entry of `meshes`, `stencils` and `shapes` in `shot.json`
+- a `spot` and a `pixel_grid` entry of `lights.json`
+
+The entry's `transform` is still where the item stood when the shot began. An item without `track` stood still, and a shot without `tracks` has nothing that moved.
+
+The import keys each tracked item's location, rotation and scale on every scene frame, from the record of the plate frame that scene frame shows, as the camera is keyed. Where the plate holds a frame, the item holds its place with it. The keys are in an action named `<object name> Track`. A quad, a box, a stencil, a spot light and a pixel grid are keyed on their own object. A model, a surface and an occlusion mesh are keyed on the empty named `<name> Root` that places them. The import's report names the objects it keyed.
+
+- A track that runs past the end of `tracks.bin`, a `track` without a whole number `offset`, and a malformed `tracks` are refused.
+- An entry with `track` in a shot without `tracks` stays where its `transform` puts it, with a warning.
+- A `frame_count` that is not the shot's number of frames is reported with a warning. A plate frame past a track's last record shows the last record.
+
 ## Avatar shading
 
 The VRM add-on builds an avatar's MToon materials for EEVEE. In Cycles they render as an emission of their texture, so an avatar shows the same colours whatever the lights do. The import option Avatar Shading chooses what the avatar renders with:
@@ -349,13 +379,11 @@ A model can come in with two copies of one material, such as `Clothing` and `Clo
 - The lighting estimate is low frequency. It lights matte surfaces well and gives a glossy surface nothing to reflect.
 - Each scene frame is keyed with the camera record of the plate frame Blender shows on it. Where the plate holds a frame, because the take has a gap or runs slower than the movie's stated rate, the camera holds its pose with it. The scene takes the frame rate Blender reads from the plate.
 - The view transform is set to Standard. AgX or Filmic would grade the plate along with the render.
-- The focus distance and the aperture are those at the shot's start. A focus pull during the shot is not followed.
 - A corrected audio stem follows the stem's anchors as they stand. Where two anchors disagree with the rest, as when the first second of a stem reads much faster than the device's rate, the sound of that stretch is squeezed or stretched to fit and its pitch moves with it.
 - The cubic that resamples a stem is not a band limited filter. On a 48 kHz stem a 3 kHz tone comes out with an error 62 dB under it, and a 10 kHz tone 0.3 dB low with an error 27 dB under it. On a 96 kHz stem those are the figures of 6 kHz and 20 kHz.
 - A stencil's and a mesh's `cull_mode` and a quad stencil's `double_sided` are not applied: each hides and catches shadows from every side. The import names each in its report.
 - The occlusion matte's limits are listed under [Occlusion matte](#occlusion-matte).
 - The lighting estimate was taken from the real set, which the real fixtures were already lighting. The world and the imported spot lights can therefore count the same light twice. Lower the world's strength or the lights' power to taste.
-- A light or a pixel grid that moved during the shot stays where it stood when the shot began.
 - `LIGHT_STRENGTH_SCALE` was fitted on one take with one avatar. Another stage or model may want another value.
 - A part of the avatar in the avatar's own shadow gets the world's light only. MikanStudio's shader gives it the shade colour under the light.
 - The world lights both bands of a toon material. MikanStudio's shader puts indirect light on the base colour alone, evened out by the material's GI equalization.
@@ -368,7 +396,8 @@ A model can come in with two copies of one material, such as `Clothing` and `Clo
 - A pixel grid's power is a convention: the emitter is read as one pixel's, and its bytes straight as power. A grid's pixels are flat faces, not boxes, and a lit pixel clips in the render.
 - A model shape without a picture shows its file's materials under the scene's light. MikanXR draws it with one material of the shape's own.
 - A quad, box or model shape that casts a shadow is black to the rays of a reflection, as a surface is. A texture movie without a `color_alpha` layout is opaque, so a picture with transparent parts shows them as the movie's colour. A plane or a surface shows its picture as an emission and takes no light.
-- A surface keeps the mesh and the transform it had when the shot began. A surface that moved or bent during the shot does not follow.
+- A surface keeps the mesh it had when the shot began. A surface that bent during the shot does not follow: only its transform moves.
+- A tracked item whose transform mirrors it, with a negative scale along one axis, is keyed with the wrong rotation. A track is taken to hold a move, a turn and a scale of positive size along the item's own axes.
 - A surface's alpha is a half of an H.264 movie, which the compression blurs a little, so the cut edge can shimmer by a pixel from frame to frame. The cut is hard: a pixel shows or it does not, and a soft edge in the picture becomes a step at the cutoff.
 - Only camera rays see a surface's picture. To the rays of a reflection a surface that casts a shadow is black.
 - A surface's shadow needs a shadow catcher to land on. A shot with no occlusion meshes has none, so its surfaces' shadows do not show until a catcher is added by hand.
@@ -409,7 +438,9 @@ For any shot, each surface's vertices and UVs are held to its mesh file, read by
 
 A pass means every mesh vertex projects through Blender's camera to within half a pixel of where the shot's pinhole camera puts it. The synthetic shot also keys its avatar onto an armature built by hand, so the avatar check needs no VRM add-on. Its two audio stems are real WAV files, one that drifts and one that does not, and the checks hold each strip's start frame, channel, name and length, that the first plays its corrected file and the second its own. A three minute stem whose device ran fast and then slow is corrected and read back: its length must be the anchors' and each of its clicks on the frame of its plate time, to a hundredth of a frame. Stems of 24 and 32 bit integers, 32 bit float and six channels are held the same way. A second import must leave the corrected file untouched, a newer stem or `shot.json` must have it written again, a stem within the tolerance must leave no file, and a folder the file cannot go into must leave a warning and a strip of the stem as recorded. Its shapes include one of each case: a quad whose movie the checks write through Blender's own encoder, a second quad sharing that movie, one whose movie is missing, one without a picture, one naming a texture the shot does not list, and a shape of an unknown kind. Behind one more flag of the fixture the synthetic shots carry the scene's other content: boxes with and without a picture and a shadow, models that keep their file's material or show a picture, one whose file is missing and one without a mesh, quad and box stencils of each cull mode and side setting with one of an unknown kind, a mesh with a cull mode, and four pixel grids, of which one is whole, one has an image a row short, one has no image and one an image of the wrong width. The checks hold every box corner and its UV to the format's table, every stencil corner and pixel face to a position worked out by hand, and each grid's image, strength and row on every frame. Three renders read the content back. Two boxes seen from outside three faces each must show the picture's top, bottom and left where the table puts them, on two frames of the movie. A bright card behind a quad stencil and a box stencil must show beside the stencil and not through it, from in front and from behind, and show whole with the stencil hidden. Every pixel of a grid of 4 by 3, whose colours differ along both axes and from frame to frame, must render its image's colour at the grid's strength on two plate frames, be black from behind and leave the gaps open, and one white pixel must light a white wall a meter away by the radiance its strength and area give, and a wall behind it not at all. On a take whose plate holds a frame, a grid must read each row on the frames the camera is keyed with that plate frame. The checks hold each plane's corners to the shot's camera as they hold the meshes, read the picture back from a render on two frames, and check the material's movie and its timing. The synthetic shot's surfaces share one bent strip of a mesh that shows a crop of the picture's width, and a `color_alpha` movie the checks write, whose alpha is nothing at the sides, whole in the middle and a half in one band. The surfaces are one of each case: cut out by its alpha, showing an opaque movie, with its movie missing, without a picture, showing a texture of an unknown layout, which is built dark, naming a mesh file the shot does not hold, which is skipped with a warning, and a shape of an unknown kind. A surface whose file holds no mesh must be skipped and leave nothing behind. The checks hold each mesh's vertices and UVs to the shot's values and each material's wiring. A render before a shadow catcher under one sun must show the picture's colours where the alpha is whole, nothing where it is cut, the half band at a cutoff of 0.25 and not at 0.75, everything at a cutoff of 0, a shadow under what shows and none under what is cut, no shadow at all without `casts_shadow`, the movie's second frame on the scene's second, and nothing from behind when single sided. Under a uniform world alone, a white plane beside the surface must be as bright with the surface's picture as with the picture black. On a flat mesh that spans the whole picture, the last column must show its colour whole and the first, where the alpha is nothing, must show nothing, so neither half of the movie bleeds into the other. The synthetic recording has two shots of different lengths that share one mesh in `shared/meshes`, and the surfaces' mesh. The first has the avatar, with its model in `shared/avatars`, the audio stems, and a `lens` member with an open aperture, which the second and the single synthetic shot leave out. Both carry the shapes, and the checks hold that each scene plays a movie image of its own, so each keeps its own timing. The synthetic shots also carry three lights: a spot that changes colour, goes dark and comes back, a spot that is dark throughout, and a light of an unknown kind. The checks hold each spot's place, that its -Z points along the shot's light direction, its cone, and its colour and power on every frame, half a frame before each key included. A second pass keys a light on a take whose plate holds a frame, and holds that each key waits for the frame the camera is keyed on, and that keys past the last plate frame land on the last frame with one warning.
 
-For any shot, the camera's depth of field is held to the shot's `lens`: off without an open aperture, and with one at the shot's focus distance and with the focal length over the aperture's diameter as the f-stop on every frame. The synthetic checks also render the edge of a white card through the camera of a shot with a wide aperture, its focus 4 m away and the card at 0.8 m, and hold the width of the blurred edge to within a quarter of a pixel of the blur MikanXR draws at that depth. A second card on the focus plane must stay sharp.
+For any shot, the camera's depth of field is held to the shot's `lens`: off without an open aperture, and with one at the shot's focus distance and with the focal length over the aperture's diameter as the f-stop on every frame. A lens with keys is held frame by frame to the key in view: its focus distance, its f-stop, and depth of field off where the aperture is closed. The first shot of the synthetic recording has such a lens. The synthetic checks also render the edge of a white card through the camera of a shot with a wide aperture, its focus 4 m away and the card at 0.8 m, and hold the width of the blurred edge to within a quarter of a pixel of the blur MikanXR draws at that depth. A second card on the focus plane must stay sharp.
+
+For any shot, each item with a transform track must be keyed on every scene frame, and on sample frames its points must stand where the track's record of the plate frame in view puts them, worked out by hand from the record. An item without a track must have no action. The first shot of the synthetic recording moves its mesh, a quad, a box, a model, a surface, a quad and a box stencil, a spot light and a pixel grid, some with a change of scale. A stencil on a plate that holds a frame must hold that frame's record, and show the last record past the end of a short track.
 
 The toon material is checked without the VRM add-on, from a description written by hand. A sphere under one spot light must show the base colour where the light is inside the ramp and the shade colour past it, each at the value the light's strength predicts, and one colour all over under a uniform world with the light off. A plane holds the alpha modes, the single sided case and the emission. The rule for a model's material copies is held on materials made by hand.
 

@@ -141,26 +141,52 @@ def check_reprojection(scene, shot, report):
 def check_depth_of_field(scene, shot, report):
     """The camera's depth of field is the shot's lens: off with a closed aperture, and with an
     open one on, at the shot's focus distance, with an f-stop on every frame that is that
-    frame's lens over the pupil's diameter."""
+    frame's lens over the pupil's diameter. A lens with keys gives each frame the focus and
+    the aperture of the latest key on or before the plate frame the frame shows, and depth of
+    field is off on the frames whose aperture is closed."""
     lens = shot.lens
     camera_data = report.camera.data
     said = [info for info in report.infos if info.startswith("Depth of field is on")]
-    if lens.aperture_diameter_mm <= 0.0:
+    numbers = frame_numbers(shot, report.plate_rate)
+    records = records_by_frame(shot, report.plate_rate)
+    # (focus distance, aperture) on each scene frame, by hand
+    held = []
+    for number in range(1, len(records) + 1):
+        if lens.keys:
+            key = [key for key in lens.keys if key[0] <= plate_frame_on(numbers, number)][-1]
+            held.append((key[1], key[2]))
+        else:
+            held.append((lens.focus_distance, lens.aperture_diameter_mm))
+    if all(aperture <= 0.0 for _, aperture in held):
         check(not camera_data.dof.use_dof, f"{scene.name}: depth of field is on for a shot whose aperture is closed")
         check(not said, f"{scene.name}: the report says depth of field is on for a shot whose aperture is closed")
         return
-    check(camera_data.dof.use_dof, f"{scene.name}: depth of field is off for a shot whose aperture is open")
     check(len(said) == 1, f"{scene.name}: the report does not say once that depth of field is on")
-    # Blender holds both in 32 bit floats
-    focus = camera_data.dof.focus_distance
-    check(abs(focus - lens.focus_distance) <= 1.0e-6 * lens.focus_distance, f"{scene.name}: the focus distance is {focus}, not {lens.focus_distance}")
+    closed = sum(1 for _, aperture in held if aperture <= 0.0)
+    if said:
+        check(("of the shot's lens" in said[0]) == bool(lens.keys), f"{scene.name}: the report is wrong about the lens's keys: {said[0]}")
+        pulled = len({focus for focus, _ in held}) > 1
+        check(("focus keyed from" in said[0]) == pulled, f"{scene.name}: the report is wrong about the focus being keyed: {said[0]}")
+        check((f"keyed off on {closed} frame(s)" in said[0]) == (closed > 0), f"{scene.name}: the report is wrong about the frames whose aperture is closed: {said[0]}")
+    if not lens.keys:
+        check(camera_data.dof.use_dof, f"{scene.name}: depth of field is off for a shot whose aperture is open")
     worst = 0.0
-    for number, record in enumerate(records_by_frame(shot, report.plate_rate), start=1):
+    worst_focus = 0.0
+    for number, (record, (focus, aperture)) in enumerate(zip(records, held), start=1):
         evaluated = camera_data.evaluated_get(evaluated_at(scene, number))
-        expected = convert.lens_from_intrinsics(record.fx, shot.image_width) / lens.aperture_diameter_mm
-        worst = max(worst, abs(evaluated.dof.aperture_fstop - expected) / expected)
-        check(evaluated.dof.focus_distance == focus, f"{scene.name}: the focus distance changes on frame {number}")
-    print(f"depth of field {scene.name}: focus {focus:.4f} m, worst f-stop error {worst:.2e} of the f-stop")
+        check(evaluated.dof.use_dof == (aperture > 0.0), f"{scene.name} frame {number}: depth of field is {'on' if evaluated.dof.use_dof else 'off'} with an aperture of {aperture} mm")
+        # Blender holds both in 32 bit floats
+        worst_focus = max(worst_focus, abs(evaluated.dof.focus_distance - focus) / focus)
+        if aperture > 0.0:
+            expected = convert.lens_from_intrinsics(record.fx, shot.image_width) / aperture
+            worst = max(worst, abs(evaluated.dof.aperture_fstop - expected) / expected)
+    evaluated_at(scene, 1)
+    focuses = sorted({focus for focus, _ in held})
+    print(
+        f"depth of field {scene.name}: focus {focuses[0]:.4f} to {focuses[-1]:.4f} m over {len(lens.keys)} lens key(s), "
+        f"{closed} frame(s) closed, worst focus error {worst_focus:.2e} of the distance, worst f-stop error {worst:.2e} of the f-stop"
+    )
+    check(worst_focus <= 1.0e-6, f"{scene.name}: the focus distance is {worst_focus:.2e} of itself off the lens's")
     check(worst <= 1.0e-6, f"{scene.name}: the f-stop is {worst:.2e} of itself off the lens over the pupil")
 
 
@@ -2382,6 +2408,209 @@ def placed_by_hand(transform, local):
     return Vector((x, -z, y))
 
 
+def matrix_in_root(obj, root):
+    """An object's matrix in the space of the empty it hangs under, from the objects' own
+    parent matrices, so it does not depend on where the empty is."""
+    matrix = Matrix.Identity(4)
+    while obj != root:
+        matrix = obj.matrix_parent_inverse @ obj.matrix_basis @ matrix
+        obj = obj.parent
+    return matrix
+
+
+def root_named(roots, name):
+    """The empty that places the item of a name, with or without a shot's label, or None."""
+    for root in roots:
+        if root.name == f"{name} Root" or root.name.startswith(f"{name} Root ("):
+            return root
+    return None
+
+
+def placed_items(shot, report):
+    """(item, the object that carries its transform, the action name's stem, samples) for
+    every item of the shot the import placed. A sample is (object, a point in the object's
+    space, that point in the item's own Mikan space).
+
+    A quad, a box, a stencil and a pixel grid are built in the item's own space, so a vertex
+    is its own Mikan point. A light has no vertex, so its origin and a point along each of
+    two axes stand in. A model, a surface and an occlusion mesh hang under an empty, and the
+    importer has moved their vertices to Blender's axes: Blender (x, y, z) is Mikan (x, z, -y).
+    """
+
+    def thinned(vertices):
+        return vertices[:: max(1, len(vertices) // 12)]
+
+    def own_space(obj):
+        return [(obj, vertex.co.copy(), tuple(vertex.co)) for vertex in thinned(list(obj.data.vertices))]
+
+    def under_root(root):
+        samples = []
+        for child in root.children_recursive:
+            if child.type != "MESH":
+                continue
+            in_root = matrix_in_root(child, root)
+            for vertex in thinned(list(child.data.vertices)):
+                x, y, z = in_root @ vertex.co
+                samples.append((child, vertex.co.copy(), (x, z, -y)))
+        return samples
+
+    placed = []
+    for items, objects in ((shot.shapes, report.shapes), (shot.boxes, report.boxes), (shot.stencils, report.stencils)):
+        placed += [(item, obj, item.name, own_space(obj)) for item, obj in zip(items, objects)]
+    by_name = {obj.name.split(" (")[0]: obj for obj in report.pixel_grids}
+    for grid in shot.pixel_grids:
+        if grid.name in by_name:
+            placed.append((grid, by_name[grid.name], grid.name, own_space(by_name[grid.name])))
+    axes = [(0.0, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0)]
+    for light, obj in zip(shot.lights, report.lights):
+        placed.append((light, obj, light.name, [(obj, Vector(axis), axis) for axis in axes]))
+    under = (
+        (shot.meshes, report.mesh_roots),
+        (shot.models, report.models),
+        (shot.surfaces, [obj.parent for obj in report.surfaces]),
+    )
+    for items, roots in under:
+        for item in items:
+            root = root_named(roots, item.name)
+            if root is not None:
+                placed.append((item, root, f"{item.name} Root", under_root(root)))
+    return placed
+
+
+def check_tracks(scene, shot, report):
+    """An item that moved during the shot is keyed on every scene frame, and on each its
+    points stand where the track's record of the plate frame in view puts them, by hand. An
+    item that stood still has no action."""
+    numbers = frame_numbers(shot, report.plate_rate)
+    count = scene.frame_end - scene.frame_start + 1
+    sample_frames = sorted({scene.frame_start + (count - 1) * step // 6 for step in range(7)}) if count > 12 else list(range(scene.frame_start, scene.frame_end + 1))
+    tracked = 0
+    worst = 0.0
+    for item, obj, stem, samples in placed_items(shot, report):
+        action = obj.animation_data.action if obj.animation_data is not None else None
+        if item.track is None:
+            check(action is None, f"{obj.name} did not move and has the action '{action.name if action else None}'")
+            check(obj not in report.tracked, f"{obj.name} did not move and the report lists it as tracked")
+            continue
+        tracked += 1
+        check(samples, f"{obj.name} has no point to follow")
+        check(obj in report.tracked, f"{obj.name} moved and the report does not list it as tracked")
+        check(action is not None and action.name.startswith(f"{stem} Track"), f"{obj.name} moved and its action is '{action.name if action else None}'")
+        check(obj.rotation_mode == "QUATERNION", f"{obj.name} is keyed and turns by {obj.rotation_mode}")
+        if action is None:
+            continue
+        for data_path, size in (("location", 3), ("rotation_quaternion", 4), ("scale", 3)):
+            for index in range(size):
+                curve = action.fcurve_ensure_for_datablock(obj, data_path, index=index)
+                points = curve.keyframe_points
+                check(len(points) == scene.frame_end, f"{obj.name}: {data_path}[{index}] has {len(points)} keys, not one per scene frame")
+                check(all(point.interpolation == "LINEAR" for point in points), f"{obj.name}: {data_path}[{index}] is not keyed linear")
+        own_worst = 0.0
+        moved = 0.0
+        for number in sample_frames:
+            depsgraph = evaluated_at(scene, number)
+            record = item.track[min(plate_frame_on(numbers, number), len(item.track) - 1)]
+            for point_obj, local, mikan_local in samples:
+                found = point_obj.evaluated_get(depsgraph).matrix_world @ local
+                own_worst = max(own_worst, (found - placed_by_hand(record, mikan_local)).length)
+                moved = max(moved, (found - placed_by_hand(item.local_to_world, mikan_local)).length)
+        worst = max(worst, own_worst)
+        check(own_worst < 1.0e-5, f"{obj.name}: a point is {own_worst:.2e} m off its track")
+        print(f"track {obj.name}: {len(item.track)} records, {len(samples)} points on {len(sample_frames)} frames, worst {own_worst:.2e} m, moved up to {moved:.3f} m")
+    for obj in report.tracked:
+        check(scene.objects.get(obj.name) is obj, f"{scene.name}: the tracked object '{obj.name}' is not in the scene")
+    check(len(report.tracked) == tracked, f"{scene.name}: the report lists {len(report.tracked)} tracked objects, and {tracked} items the import placed have a track")
+    said = [info for info in report.infos if "from their transform tracks" in info]
+    check(len(said) == (1 if report.tracked else 0), f"{scene.name}: {len(said)} info line(s) name the tracked objects")
+    if said:
+        check(all(f"'{obj.name}'" in said[0] for obj in report.tracked), f"{scene.name}: the info line does not name every tracked object: {said[0]}")
+    evaluated_at(scene, 1)
+    print(f"tracks {scene.name}: {tracked} tracked objects, worst point {worst:.2e} m")
+
+
+# What the import keys from a track in the synthetic shot with motion and every kind of content
+SYNTHETIC_TRACKED = [
+    "Table Root",
+    "SHP_TierList",
+    "SHP_Crate",
+    "SHP_Billboard Root",
+    "SHP_Character Root",
+    "STN_Window",
+    "STN_Desk",
+    "LIGHT_gen_0",
+    "GRID_Panel",
+]
+
+
+def check_synthetic_motion(shot, report, with_motion):
+    """The synthetic shot with motion is the cases the track and lens checks are meant to
+    see, and the one without has nothing keyed from a track."""
+    names = sorted(obj.name.split(" (")[0] for obj in report.tracked)
+    if not with_motion:
+        check(not names, f"a shot without motion has the tracked objects {names}")
+        check(not shot.lens.keys, "a shot without motion has lens keys")
+        return
+    check(names == sorted(SYNTHETIC_TRACKED), f"the synthetic shot's tracked objects are {names}")
+    scaled = [item for item, *_ in placed_items(shot, report) if item.track is not None and any(abs(sum(row[column] ** 2 for row in item.track[-1][:3]) - 1.0) > 0.05 for column in range(3))]
+    check(len(scaled) >= 2, "fewer than two of the synthetic tracks change scale")
+    keys = shot.lens.keys
+    check(len({key[1] for key in keys}) > 1, "the synthetic lens keys do not pull the focus")
+    check(any(key[2] == 0.0 for key in keys) and keys[0][2] > 0.0 and keys[-1][2] > 0.0, "the synthetic lens keys do not close the aperture for a while")
+
+
+def check_tracks_follow_the_camera(scene, shot):
+    """On a take whose plate holds a frame, a tracked object holds the record of the held
+    plate frame, as the camera holds its pose, and takes each later record on the frame the
+    camera is keyed on for it. A plate frame past the track's last record shows the last."""
+    rate = scene.render.fps / scene.render.fps_base
+    period = 1.0e6 / rate
+    # The plate holds its second frame for two frames more
+    frames = [
+        dataclasses.replace(frame, time_us=frame.time_us + (round(2 * period) if index >= 2 else 0))
+        for index, frame in enumerate(shot.frames)
+    ]
+    count = len(frames)
+    base = shot.stencils[0]
+    # One record short of the shot, so the last scene frame has no record of its own
+    track = [synthetic_shot.moving_transform(base.local_to_world, index, 2, with_scale=True) for index in range(count - 1)]
+    stencil = dataclasses.replace(base, name="held track check", track=track)
+    held_shot = dataclasses.replace(shot, frames=frames, stencils=[stencil])
+    numbers = frame_numbers(held_shot, rate)
+    check(numbers[2] == 5 and numbers[3] == 6, f"the held plate's frames are {numbers}, so the check cannot tell the two rules apart")
+
+    collection = bpy.data.collections.new("held track check")
+    scene.collection.children.link(collection)
+    report = build_scene.ImportReport()
+    build_scene.add_stencils(collection, held_shot, report, plate_rate=rate)
+    obj = report.stencils[0]
+    check(report.tracked == [obj], "the stencil with a track is not reported as tracked")
+    corners = [vertex.co.copy() for vertex in obj.data.vertices]
+
+    def off_record(matrix, record):
+        return max((matrix @ corner - placed_by_hand(track[record], tuple(corner))).length for corner in corners)
+
+    # (scene frame, the record in view). Frames 3 and 4 show the held plate frame, so the
+    # stencil still stands on record 1, which the plate frame's own number would have left
+    # on frame 3. The last frame shows the plate frame past the track's end.
+    cases = [(1, 0), (2, 1), (3, 1), (4, 1), (numbers[2], 2), (numbers[3], 3), (numbers[-1], count - 2)]
+    worst = 0.0
+    for number, record in cases:
+        matrix = obj.evaluated_get(evaluated_at(scene, number)).matrix_world.copy()
+        error = off_record(matrix, record)
+        worst = max(worst, error)
+        check(error < 1.0e-5, f"held plate, frame {number}: the stencil is {error:.2e} m off record {record}")
+        others = min(off_record(matrix, other) for other in range(count - 1) if other != record)
+        check(others > 1.0e-3, f"held plate, frame {number}: the records are too alike for the check to tell them apart")
+    print(f"track on a held plate: plate frames on {numbers}, records {[record for _, record in cases]} on frames {[number for number, _ in cases]}, worst {worst:.2e} m")
+
+    mesh, action = obj.data, obj.animation_data.action
+    bpy.data.objects.remove(obj)
+    bpy.data.meshes.remove(mesh)
+    bpy.data.actions.remove(action)
+    bpy.data.collections.remove(collection)
+    scene.frame_set(1)
+
+
 def check_seen_as_it_casts(obj, casts_shadow):
     """A shape that casts a shadow is seen by every ray, and one that casts none by the camera alone."""
     seen = [getattr(obj, name) for name in build_scene.SHAPE_HIDDEN_FROM_RAYS]
@@ -3787,7 +4016,7 @@ def check_matte_composite(work_dir):
 
 def check_imported_shot(scene, shot, report):
     """What every import is checked for: the camera, the frame range, the reprojection, the
-    avatars, the sound strips, the lights, the matte, the shapes and the surfaces. Returns the texture
+    depth of field, the transform tracks, the avatars, the sound strips, the lights, the matte, the shapes and the surfaces. Returns the texture
     movie images the scene's shapes and surfaces play."""
     check(report.scene is scene, f"the report of {shot.folder.name} names another scene")
     check(scene.camera is report.camera, f"{scene.name}: the scene camera is not the imported one")
@@ -3797,6 +4026,7 @@ def check_imported_shot(scene, shot, report):
     check(scene.frame_end == max(frame_numbers(shot, report.plate_rate)), f"{scene.name}: the frame range does not cover the track")
     check_reprojection(scene, shot, report)
     check_depth_of_field(scene, shot, report)
+    check_tracks(scene, shot, report)
     report_avatars(shot, report)
     check_sound_strips(scene, shot, report)
     check_lights(scene, shot, report)
@@ -3914,11 +4144,13 @@ def check_synthetic_recording(work_dir):
     check([shot.folder.name for shot in shots] == names, "the recording's shots are not in shot order")
     meshes = [shot.meshes[0].path for shot in shots]
     check(meshes[0] == meshes[1] and "shared" in meshes[0].parts, "the shots do not share the mesh in shared/meshes")
-    for shot, report in zip(shots, reports):
+    for index, (shot, report) in enumerate(zip(shots, reports)):
         check_synthetic_mesh_placement(report)
         check_synthetic_lights(shot, report)
         check_synthetic_surfaces(report.scene, shot, report)
         check_synthetic_content(shot, report)
+        # The first shot is the one with motion
+        check_synthetic_motion(shot, report, with_motion=index == 0)
     check(shots[0].models[0].mesh_path == shots[1].models[0].mesh_path, "the shots do not share the model's mesh")
     check(shots[0].surfaces[0].mesh_path == shots[1].surfaces[0].mesh_path, "the shots do not share the surface's mesh")
     check(
@@ -3998,6 +4230,8 @@ def main():
                 check_light_keys_follow_the_camera(scene, shot)
                 check_light_without_cone_or_range(scene, shot)
                 check_synthetic_content(shot, report)
+                check_synthetic_motion(shot, report, with_motion=False)
+                check_tracks_follow_the_camera(scene, shot)
                 check_pixel_grid_rows_follow_the_camera(scene, shot)
                 check_box_render(shot, work_dir)
                 check_stencil_render(shot, work_dir)

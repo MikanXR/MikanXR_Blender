@@ -1952,3 +1952,271 @@ def test_a_matte_of_fewer_images_than_frames_is_kept_with_a_warning(tmp_path):
 def test_refuses_a_malformed_matte(tmp_path, change, message):
     with pytest.raises(shot_module.ShotError, match=message):
         shot_module.load_shot(_matte_shot(tmp_path, change))
+
+
+def _motion_shot(tmp_path, change=None, change_lights=None, **flags):
+    """A synthetic shot with motion and every kind of content. change edits shot.json and
+    change_lights edits lights.json before the load."""
+    options = dict(with_shapes=True, with_surfaces=True, with_lights=True, with_content=True, with_lens=True)
+    options.update(flags)
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_motion=True, **options)
+    if change is not None:
+        _rewrite_manifest(folder, change)
+    if change_lights is not None:
+        path = folder / "lights.json"
+        table = json.loads(path.read_text(encoding="utf-8"))
+        change_lights(table)
+        path.write_text(json.dumps(table), encoding="utf-8")
+    return folder
+
+
+def _as_float32(matrix):
+    return [list(struct.unpack("<4f", struct.pack("<4f", *row))) for row in matrix]
+
+
+def _moving_items(shot):
+    """(item, variant, with scale) for every item of a shot that the fixture moves."""
+    listed = [
+        (shot.meshes, synthetic_shot.MOVING_MESHES),
+        (shot.shapes + shot.surfaces + shot.boxes + shot.models, synthetic_shot.MOVING_SHAPES),
+        (shot.stencils, synthetic_shot.MOVING_STENCILS),
+        (shot.lights + shot.pixel_grids, synthetic_shot.MOVING_LIGHTS),
+    ]
+    return [(item, *moving[item.name]) for items, moving in listed for item in items if item.name in moving]
+
+
+def test_loads_the_transform_tracks(tmp_path):
+    shot = shot_module.load_shot(_motion_shot(tmp_path))
+    moving = _moving_items(shot)
+    count = sum(
+        len(names)
+        for names in (
+            synthetic_shot.MOVING_MESHES,
+            synthetic_shot.MOVING_SHAPES,
+            synthetic_shot.MOVING_STENCILS,
+            synthetic_shot.MOVING_LIGHTS,
+        )
+    )
+    assert len(moving) == count
+    # One of each kind the import places
+    kinds = {type(item) for item, _, _ in moving}
+    assert kinds == {
+        shot_module.ShotMesh,
+        shot_module.ShotShape,
+        shot_module.ShotSurface,
+        shot_module.ShotBox,
+        shot_module.ShotModelShape,
+        shot_module.ShotStencil,
+        shot_module.ShotLight,
+        shot_module.ShotPixelGrid,
+    }
+    for item, variant, with_scale in moving:
+        assert len(item.track) == synthetic_shot.FRAME_COUNT
+        for index, matrix in enumerate(item.track):
+            expected = synthetic_shot.moving_transform(item.local_to_world, index, variant, with_scale)
+            assert matrix == _as_float32(expected), f"{item.name} frame {index}"
+        # The transform is the track's first record, and the item moves after it
+        assert item.track[0] == _as_float32(item.local_to_world)
+        assert item.track[1] != item.track[0]
+    assert not any("track" in warning for warning in shot.warnings)
+
+
+def test_an_item_that_stood_still_has_no_track(tmp_path):
+    shot = shot_module.load_shot(_motion_shot(tmp_path))
+    still = [item for item in shot.shapes + shot.boxes + shot.stencils + shot.lights + shot.pixel_grids if item.track is None]
+    assert {item.name for item in still} >= {"SHP_TierListCopy", "SHP_Carton", "STN_Door", "LIGHT_gen_1", "GRID_Strip"}
+
+
+def test_a_shot_without_motion_has_no_tracks(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(
+        tmp_path / "shot", with_shapes=True, with_surfaces=True, with_lights=True, with_content=True, with_lens=True
+    )
+    assert not (folder / synthetic_shot.TRACKS_FILE).exists()
+    shot = shot_module.load_shot(folder)
+    items = shot.meshes + shot.shapes + shot.surfaces + shot.boxes + shot.models + shot.stencils
+    assert all(item.track is None for item in items + shot.lights + shot.pixel_grids)
+    assert shot.lens.keys == []
+
+
+def test_the_recording_carries_motion_on_its_first_shot_only(tmp_path):
+    recording = synthetic_shot.write_synthetic_recording(tmp_path / "recording", with_shapes=True, with_lights=True)
+    first, second = (shot_module.load_shot(recording / name) for name, *_ in synthetic_shot.RECORDING_SHOTS)
+    assert first.meshes[0].track is not None and first.shapes[0].track is not None and first.lights[0].track is not None
+    assert first.lens.keys == [tuple(key) for key in synthetic_shot.LENS_KEYS]
+    assert second.meshes[0].track is None and second.shapes[0].track is None and second.lights[0].track is None
+    assert second.lens.keys == []
+
+
+def test_a_track_without_a_tracks_member_is_a_warning(tmp_path):
+    shot = shot_module.load_shot(_motion_shot(tmp_path, lambda m: m.pop("tracks")))
+    moving = _moving_items(shot)
+    assert moving and all(item.track is None for item, _, _ in moving)
+    for item, _, _ in moving:
+        said = [w for w in shot.warnings if f"'{item.name}' has a transform track" in w]
+        assert len(said) == 1 and "names no tracks file" in said[0]
+    # The item stays where its transform puts it
+    assert shot.shapes[0].local_to_world == synthetic_shot.shape_local_to_world(0)
+
+
+def test_tracks_of_another_length_than_the_shot_are_kept_with_a_warning(tmp_path):
+    shot = shot_module.load_shot(_motion_shot(tmp_path, lambda m: m["tracks"].update(frame_count=3)))
+    assert len(shot.stencils[0].track) == 3
+    assert any("3 records" in w and "5 frames" in w and "last record" in w for w in shot.warnings)
+
+
+def _past_the_end(manifest):
+    # The last whole record starts a record before the end of the file
+    manifest["stencils"][0]["track"]["offset"] = 64 * synthetic_shot.FRAME_COUNT * 8 + 1
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda m: m.update(tracks="tracks.bin"), "malformed tracks member"),
+        (lambda m: m["tracks"].pop("file"), "names an empty member"),
+        (lambda m: m["tracks"].update(file="absent.bin"), "'absent.bin' is missing"),
+        (lambda m: m["tracks"].update(file="../tracks.bin"), "outside the shot folder"),
+        (lambda m: m["tracks"].pop("frame_count"), "tracks has no valid 'frame_count'"),
+        (lambda m: m["tracks"].update(frame_count=0), "tracks has no valid 'frame_count'"),
+        (lambda m: m["tracks"].update(frame_count=5.0), "tracks has no valid 'frame_count'"),
+        (lambda m: m["tracks"].update(frame_count=6), "The file is short"),
+        (_past_the_end, "The file is short"),
+        (lambda m: m["meshes"][0].update(track=128), "mesh 0 has a malformed 'track'"),
+        (lambda m: m["meshes"][0].update(track={}), "mesh 0 track has no valid 'offset'"),
+        (lambda m: m["shapes"][0].update(track={"offset": -64}), "shape 0 track has no valid 'offset'"),
+        (lambda m: m["shapes"][0].update(track={"offset": 64.0}), "shape 0 track has no valid 'offset'"),
+        (lambda m: m["stencils"][0].update(track={"offset": "0"}), "stencil 0 track has no valid 'offset'"),
+        (lambda m: m["stencils"][0].update(track=[0]), "stencil 0 has a malformed 'track'"),
+    ],
+)
+def test_refuses_a_malformed_track(tmp_path, change, message):
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_shot(_motion_shot(tmp_path, change))
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda t: t["lights"][0].update(track=True), "light 0 has a malformed 'track'"),
+        (lambda t: t["lights"][0].update(track={"offset": None}), "light 0 track has no valid 'offset'"),
+        (lambda t: t["lights"][3].update(track={"offset": 1 << 20}), "The file is short"),
+    ],
+)
+def test_refuses_a_malformed_light_track(tmp_path, change, message):
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_shot(_motion_shot(tmp_path, change_lights=change))
+
+
+def test_refuses_a_track_that_holds_no_number(tmp_path):
+    folder = _motion_shot(tmp_path)
+    path = folder / synthetic_shot.TRACKS_FILE
+    data = bytearray(path.read_bytes())
+    data[64 * 2 + 4 : 64 * 2 + 8] = struct.pack("<f", math.nan)
+    path.write_bytes(bytes(data))
+    with pytest.raises(shot_module.ShotError, match="not a number"):
+        shot_module.load_shot(folder)
+
+
+def test_the_track_of_a_skipped_entry_is_not_read(tmp_path):
+    def change(manifest):
+        pipe = next(entry for entry in manifest["stencils"] if entry["name"] == "STN_Pipe")
+        pipe["track"] = {"offset": 1 << 20}
+
+    shot = shot_module.load_shot(_motion_shot(tmp_path, change))
+    assert any("'STN_Pipe' is skipped" in w for w in shot.warnings)
+
+
+def test_loads_the_lens_keys(tmp_path):
+    shot = shot_module.load_shot(_motion_shot(tmp_path))
+    assert shot.lens.keys == [tuple(key) for key in synthetic_shot.LENS_KEYS]
+    assert all(isinstance(value, float) for key in shot.lens.keys for value in key[1:])
+    # The member's own values are the first frame's
+    assert (shot.lens.focus_distance, shot.lens.aperture_diameter_mm) == shot.lens.keys[0][1:]
+
+
+def test_a_lens_with_an_empty_list_of_keys_has_none(tmp_path):
+    shot = shot_module.load_shot(_motion_shot(tmp_path, lambda m: m["lens"].update(keys=[])))
+    assert shot.lens.keys == []
+
+
+@pytest.mark.parametrize(
+    "keys, message",
+    [
+        ({"0": [2.0, 10.0]}, "lens 'keys' is not a list"),
+        ([[0, 2.0]], "'keys' holds an entry"),
+        ([[0, 2.0, 10.0, 1.0]], "'keys' holds an entry"),
+        ([[0.0, 2.0, 10.0]], "'keys' holds an entry"),
+        ([[True, 2.0, 10.0]], "'keys' holds an entry"),
+        ([[-1, 2.0, 10.0]], "'keys' holds an entry"),
+        ([[0, 0.0, 10.0]], "'keys' holds an entry"),
+        ([[0, -2.0, 10.0]], "'keys' holds an entry"),
+        ([[0, "2", 10.0]], "'keys' holds an entry"),
+        ([[0, math.inf, 10.0]], "'keys' holds an entry"),
+        ([[0, 2.0, -0.5]], "'keys' holds an entry"),
+        ([[0, 2.0, math.nan]], "'keys' holds an entry"),
+        ([[0, 2.0, True]], "'keys' holds an entry"),
+        ([[0, 2.0, 10.0], [0, 2.5, 10.0]], "lens has keys out of order"),
+        ([[0, 2.0, 10.0], [3, 2.5, 10.0], [2, 2.5, 8.0]], "lens has keys out of order"),
+        ([[1, 2.0, 10.0]], "first key on frame 1"),
+    ],
+)
+def test_refuses_a_malformed_lens_key(tmp_path, keys, message):
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_shot(_motion_shot(tmp_path, lambda m: m["lens"].update(keys=keys)))
+
+
+def test_a_lens_key_may_be_closed_and_take_whole_numbers(tmp_path):
+    shot = shot_module.load_shot(_motion_shot(tmp_path, lambda m: m["lens"].update(keys=[[0, 3, 0], [2, 4, 16]])))
+    assert shot.lens.keys == [(0, 3.0, 0.0), (2, 4.0, 16.0)]
+
+
+def test_held_lens_values_are_those_of_the_latest_key():
+    lens = shot_module.ShotLens(2.2, 12.5, keys=[(0, 2.2, 12.5), (2, 2.6, 0.0), (5, 3.1, 20.0)])
+    plate_frames = [0, 1, 1, 2, 3, 4, 5, 6, 9]
+    assert shot_module.held_lens_values(lens, plate_frames) == [
+        (2.2, 12.5),
+        (2.2, 12.5),
+        (2.2, 12.5),
+        (2.6, 0.0),
+        (2.6, 0.0),
+        (2.6, 0.0),
+        (3.1, 20.0),
+        (3.1, 20.0),
+        (3.1, 20.0),
+    ]
+
+
+def test_a_lens_without_keys_holds_its_own_values():
+    lens = shot_module.ShotLens(1.5, 8.0)
+    assert shot_module.held_lens_values(lens, [0, 1, 2]) == [(1.5, 8.0)] * 3
+
+
+def _held_plate(shot):
+    """The shot with its plate holding the second frame for two scene frames more."""
+    period = 1.0e6 / shot.frame_rate
+    for index, frame in enumerate(shot.frames):
+        if index >= 2:
+            frame.time_us += round(2 * period)
+    return shot
+
+
+def test_the_lens_follows_the_plate_frame_in_view(tmp_path):
+    shot = _held_plate(shot_module.load_shot(_motion_shot(tmp_path)))
+    plate_frames = shot_module.plate_frames_by_frame(shot)
+    assert plate_frames == [0, 1, 1, 1, 2, 3, 4]
+    keys = synthetic_shot.LENS_KEYS
+    # Key 1 is held with the plate frame it is on, and key 3 to the shot's end
+    expected = [tuple(keys[index][1:]) for index in (0, 1, 1, 1, 2, 3, 3)]
+    assert shot_module.lens_by_frame(shot) == expected
+
+
+def test_a_track_follows_the_plate_frame_in_view(tmp_path):
+    shot = _held_plate(shot_module.load_shot(_motion_shot(tmp_path)))
+    track = shot.stencils[0].track
+    by_frame = shot_module.track_by_frame(shot, track)
+    assert [track.index(matrix) for matrix in by_frame] == [0, 1, 1, 1, 2, 3, 4]
+
+
+def test_a_plate_frame_past_a_track_reads_its_last_record():
+    track = [[[float(index)]] for index in range(3)]
+    assert shot_module.track_records(track, [0, 1, 2, 3, 7]) == [track[0], track[1], track[2], track[2], track[2]]

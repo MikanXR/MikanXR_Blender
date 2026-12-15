@@ -27,6 +27,8 @@ LIGHTING_FORMAT = "mikan-shot-lighting"
 AVATARS_FORMAT = "mikan-shot-avatars"
 LIGHTS_FORMAT = "mikan-shot-lights"
 AVATARS_BINARY_NAME = "avatars.bin"
+# A transform track's record: one float32 matrix, row major, for one plate frame
+TRACK_RECORD_BYTES = 64
 MANIFEST_NAME = "shot.json"
 
 AUDIO_STEM_KINDS = ("input", "loopback")
@@ -60,6 +62,9 @@ class ShotMesh:
     client_holdout: bool = True
     # The stencil's cull mode, one of CULL_MODES. The import reports it and does not apply it.
     cull_mode: str = "none"
+    # local_to_world on each plate frame, for a mesh that moved during the shot. None for one
+    # that stood still.
+    track: list | None = None
 
 
 @dataclass
@@ -157,6 +162,8 @@ class ShotShape:
     # The name of one of the shot's textures, or None when the shape has no picture
     texture: str | None = None
     casts_shadow: bool = False
+    # local_to_world on each plate frame, or None for one that stood still
+    track: list | None = None
 
 
 @dataclass
@@ -175,6 +182,8 @@ class ShotBox:
     sampler: str = ""
     # The name of one of the shot's textures, or None when the shape has no picture
     texture: str | None = None
+    # local_to_world on each plate frame, or None for one that stood still
+    track: list | None = None
 
 
 @dataclass
@@ -192,6 +201,8 @@ class ShotModelShape:
     sampler: str = ""
     # The name of one of the shot's textures, or None when no picture is bound
     texture: str | None = None
+    # local_to_world on each plate frame, or None for one that stood still
+    track: list | None = None
 
 
 @dataclass
@@ -220,6 +231,8 @@ class ShotStencil:
     double_sided: bool = False
     # One of CULL_MODES. The import reports it and does not apply it.
     cull_mode: str = "none"
+    # local_to_world on each plate frame, or None for one that stood still
+    track: list | None = None
 
 
 @dataclass
@@ -241,6 +254,8 @@ class ShotSurface:
     sampler: str = ""
     # The name of one of the shot's textures, or None when the surface has no picture
     texture: str | None = None
+    # local_to_world on each plate frame, or None for one that stood still
+    track: list | None = None
 
 
 @dataclass
@@ -259,6 +274,8 @@ class ShotLight:
     # (plate frame index, red, green, blue) in raw DMX bytes, in frame order, the first on
     # frame 0. A key holds until the next one.
     keys: list = field(default_factory=list)
+    # local_to_world on each plate frame, or None for one that stood still
+    track: list | None = None
 
 
 @dataclass
@@ -283,6 +300,8 @@ class ShotPixelGrid:
     pixels_path: Path
     # The image's height, a row per plate frame
     image_rows: int
+    # local_to_world on each plate frame, or None for one that stood still
+    track: list | None = None
 
 
 @dataclass
@@ -295,12 +314,41 @@ class ShotLights:
 
 @dataclass
 class ShotLens:
-    """The camera's depth of field, as it stood when the shot began."""
+    """The camera's depth of field. The two values are those of the shot's first frame."""
 
     # Meters from the camera along its forward axis to the plane in focus
     focus_distance: float = 1.0
     # The entrance pupil's diameter in millimeters. 0 is no depth of field.
     aperture_diameter_mm: float = 0.0
+    # (plate frame index, focus_distance, aperture_diameter_mm), in frame order, the first on
+    # frame 0, for a lens that changed during the shot. A key holds until the next one. Empty
+    # for a lens that kept its values.
+    keys: list = field(default_factory=list)
+
+
+@dataclass
+class ShotTracks:
+    """The shot's transform tracks: the bytes of tracks.bin, in which a track is frame_count
+    records of 16 float32, row major, one per plate frame from frame 0."""
+
+    path: Path
+    frame_count: int
+    data: bytes
+
+    def read(self, offset: int, label: str) -> list:
+        """The matrices of the track that starts at a byte offset, one per plate frame."""
+        end = offset + TRACK_RECORD_BYTES * self.frame_count
+        if end > len(self.data):
+            raise ShotError(
+                f"{self.path.name} is {len(self.data)} bytes, and {label} needs {self.frame_count} records of "
+                f"{TRACK_RECORD_BYTES} bytes from byte {offset}. The file is short."
+            )
+        matrices = []
+        for values in struct.iter_unpack("<16f", self.data[offset:end]):
+            if not all(math.isfinite(value) for value in values):
+                raise ShotError(f"{label} holds a value in {self.path.name} that is not a number.")
+            matrices.append([list(values[0:4]), list(values[4:8]), list(values[8:12]), list(values[12:16])])
+        return matrices
 
 
 @dataclass
@@ -701,6 +749,41 @@ def _positive_number(entry: dict, key: str, label: str) -> float:
     return float(value)
 
 
+def load_tracks(folder: Path, block, shared: Path | None = None) -> ShotTracks:
+    """shot.json's tracks member, with the bytes of the file it names."""
+    label = f"{MANIFEST_NAME} tracks"
+    if not isinstance(block, dict):
+        raise ShotError(f"{MANIFEST_NAME} has a malformed tracks member.")
+    path = _member_path(folder, block.get("file", ""), MANIFEST_NAME, shared)
+    frame_count = _positive_int(block, "frame_count", label)
+    try:
+        data = path.read_bytes()
+    except OSError as error:
+        raise ShotError(f"{path.name} could not be read: {error}") from None
+    return ShotTracks(path=path, frame_count=frame_count, data=data)
+
+
+def _read_track(entry: dict, name: str, label: str, tracks: ShotTracks | None, warnings: list):
+    """The per frame matrices of an entry that has a track, or None for one that has none.
+
+    An entry with a track in a shot that names no tracks file stays where its transform puts
+    it, with a line added to warnings.
+    """
+    if "track" not in entry:
+        return None
+    track = entry["track"]
+    if not isinstance(track, dict):
+        raise ShotError(f"{label} has a malformed 'track'.")
+    offset = _non_negative_int(track, "offset", f"{label} track")
+    if tracks is None:
+        warnings.append(
+            f"'{name}' has a transform track and {MANIFEST_NAME} names no tracks file, so it stays where it "
+            "stood when the shot began."
+        )
+        return None
+    return tracks.read(offset, label)
+
+
 TEXTURE_LAYOUT_COLOR_ALPHA = "color_alpha"
 # The layouts the add-on reads. A texture without the key is an opaque colour movie.
 TEXTURE_LAYOUTS = ("", TEXTURE_LAYOUT_COLOR_ALPHA)
@@ -765,13 +848,21 @@ def _cull_mode(entry: dict, label: str) -> str:
     return value
 
 
-def load_shapes(folder: Path, block, textures: list, warnings: list, shared: Path | None = None) -> ShotShapes:
+def load_shapes(
+    folder: Path,
+    block,
+    textures: list,
+    warnings: list,
+    shared: Path | None = None,
+    tracks: ShotTracks | None = None,
+) -> ShotShapes:
     """The shapes shot.json's shapes block names that the add-on builds, each kind apart.
 
     A shape of a kind it does not build is skipped, and so is a surface or a model with no
     mesh, which is how the shot lists one it had no mesh for when the shot began. A shape
     naming a texture the shot does not list, or one of a layout the add-on does not read,
     keeps no picture. Each adds a line to warnings. A mesh file is not required to exist.
+    A shape that moved carries its track, read from tracks.
     """
     if not isinstance(block, list):
         raise ShotError(f"{MANIFEST_NAME} 'shapes' is not a list.")
@@ -813,6 +904,7 @@ def load_shapes(folder: Path, block, textures: list, warnings: list, shared: Pat
         if kind in SHAPE_KINDS_WITH_A_MESH and "mesh" not in entry:
             warnings.append(f"The shape '{name}' is skipped: the shot holds no mesh for it.")
             continue
+        common["track"] = _read_track(entry, name, label, tracks, warnings)
         if kind == SHAPE_KIND_SURFACE:
             alpha_cutoff = _non_negative_number(entry, "alpha_cutoff", label) if "alpha_cutoff" in entry else 0.5
             if alpha_cutoff > 1.0:
@@ -858,10 +950,11 @@ STENCIL_KIND_BOX = "box"
 STENCIL_KINDS = (STENCIL_KIND_QUAD, STENCIL_KIND_BOX)
 
 
-def load_stencils(block, warnings: list) -> list:
+def load_stencils(block, warnings: list, tracks: ShotTracks | None = None) -> list:
     """The quad and box stencils shot.json's stencils block names.
 
     A stencil of a kind the add-on does not build is skipped, with a line added to warnings.
+    A stencil that moved carries its track, read from tracks.
     """
     if not isinstance(block, list):
         raise ShotError(f"{MANIFEST_NAME} 'stencils' is not a list.")
@@ -884,6 +977,7 @@ def load_stencils(block, warnings: list) -> list:
                 local_to_world=matrix_from_row_major(_require(entry, "transform", MANIFEST_NAME)),
                 double_sided=_flag(entry, "double_sided", False, label),
                 cull_mode=_cull_mode(entry, label),
+                track=_read_track(entry, name, label, tracks, warnings),
             )
         )
     return stencils
@@ -950,7 +1044,7 @@ def _positive_numbers(entry: dict, key: str, count: int, label: str) -> tuple:
 
 
 def _read_pixel_grid(
-    folder: Path, entry: dict, name: str, label: str, file_name: str, frame_count: int, warnings: list, shared
+    folder: Path, entry: dict, name: str, label: str, file_name: str, frame_count: int, warnings: list, shared, tracks
 ):
     """A pixel grid of lights.json, or None with a line added to warnings for a grid whose
     image is missing, is not a PNG, or is not one column per pixel wide."""
@@ -990,15 +1084,19 @@ def _read_pixel_grid(
             "frames. A plate frame past the last row shows the last row."
         )
     grid.image_rows = height
+    grid.track = _read_track(entry, name, label, tracks, warnings)
     return grid
 
 
-def load_lights(folder: Path, relative: str, warnings: list, shared: Path | None = None) -> ShotLights:
+def load_lights(
+    folder: Path, relative: str, warnings: list, shared: Path | None = None, tracks: ShotTracks | None = None
+) -> ShotLights:
     """The lights that lights.json names that the add-on builds, the spots and the pixel grids
     apart.
 
     A light of a kind it does not build is skipped, and so is a pixel grid whose image the
-    add-on cannot use. Each adds a line to warnings.
+    add-on cannot use. Each adds a line to warnings. A light that moved carries its track,
+    read from tracks, the shot's own.
     """
     path = _member_path(folder, relative, MANIFEST_NAME, shared)
     table = _read_json(path)
@@ -1019,7 +1117,7 @@ def load_lights(folder: Path, relative: str, warnings: list, shared: Path | None
             warnings.append(f"The light '{name}' is skipped: its kind {kind!r} is not one this add-on builds.")
             continue
         if kind == LIGHT_KIND_PIXEL_GRID:
-            grid = _read_pixel_grid(folder, entry, name, label, path.name, frame_count, warnings, shared)
+            grid = _read_pixel_grid(folder, entry, name, label, path.name, frame_count, warnings, shared, tracks)
             if grid is not None:
                 lights.pixel_grids.append(grid)
             continue
@@ -1034,19 +1132,52 @@ def load_lights(folder: Path, relative: str, warnings: list, shared: Path | None
                 max_wattage=_non_negative_number(entry, "max_wattage", label),
                 lumens_per_watt=_non_negative_number(entry, "lumens_per_watt", label),
                 keys=_read_light_keys(entry, label),
+                track=_read_track(entry, name, label, tracks, warnings),
             )
         )
     return lights
 
 
+def _read_lens_keys(block: dict, label: str) -> list:
+    """The lens member's keys, each held to what the member's own two values are held to."""
+    values = block.get("keys", [])
+    if not isinstance(values, list):
+        raise ShotError(f"{label} 'keys' is not a list.")
+    keys = []
+    for value in values:
+        if (
+            not isinstance(value, list)
+            or len(value) != 3
+            or isinstance(value[0], bool)
+            or not isinstance(value[0], int)
+            or value[0] < 0
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in value[1:])
+            or value[1] <= 0.0
+            or value[2] < 0.0
+        ):
+            raise ShotError(
+                f"{label} 'keys' holds an entry that is not a [frame, focus_distance, aperture_diameter_mm] key "
+                "with a focus distance above 0 and an aperture of 0 or more."
+            )
+        if keys and value[0] <= keys[-1][0]:
+            raise ShotError(f"{label} has keys out of order.")
+        keys.append((value[0], float(value[1]), float(value[2])))
+    # A key holds until the next, so the lens has its values from the first frame only when
+    # its first key is there
+    if keys and keys[0][0] != 0:
+        raise ShotError(f"{label} has its first key on frame {keys[0][0]}, not on frame 0.")
+    return keys
+
+
 def load_lens(block) -> ShotLens:
-    """shot.json's lens member. Both of its values are required."""
+    """shot.json's lens member. Both of its values are required, and its keys are not."""
     label = f"{MANIFEST_NAME} lens"
     if not isinstance(block, dict):
         raise ShotError(f"{MANIFEST_NAME} has a malformed lens.")
     return ShotLens(
         focus_distance=_positive_number(block, "focus_distance", label),
         aperture_diameter_mm=_non_negative_number(block, "aperture_diameter_mm", label),
+        keys=_read_lens_keys(block, label),
     )
 
 
@@ -1172,17 +1303,29 @@ def load_shot(path) -> Shot:
     if "lens" in manifest:
         shot.lens = load_lens(manifest["lens"])
 
+    tracks = None
+    if "tracks" in manifest:
+        tracks = load_tracks(folder, manifest["tracks"], shared)
+        if tracks.frame_count != shot.frame_count:
+            shot.warnings.append(
+                f"The transform tracks have {tracks.frame_count} records each, and the shot has {shot.frame_count} "
+                "frames. A plate frame past a track's last record shows the last record."
+            )
+
     for index, entry in enumerate(manifest.get("meshes", [])):
+        label = f"{MANIFEST_NAME} mesh {index}"
         if not isinstance(entry, dict):
-            raise ShotError(f"{MANIFEST_NAME} mesh {index} is malformed.")
+            raise ShotError(f"{label} is malformed.")
         mesh_path = _member_path(folder, entry.get("file", ""), MANIFEST_NAME, shared)
+        name = str(entry.get("name") or mesh_path.stem)
         shot.meshes.append(
             ShotMesh(
-                name=str(entry.get("name") or mesh_path.stem),
+                name=name,
                 path=mesh_path,
                 local_to_world=matrix_from_row_major(_require(entry, "transform", MANIFEST_NAME)),
                 client_holdout=bool(entry.get("client_holdout", True)),
-                cull_mode=_cull_mode(entry, f"{MANIFEST_NAME} mesh {index}"),
+                cull_mode=_cull_mode(entry, label),
+                track=_read_track(entry, name, label, tracks, shot.warnings),
             )
         )
 
@@ -1219,14 +1362,14 @@ def load_shot(path) -> Shot:
         shot.textures = load_textures(folder, manifest["textures"], shared)
 
     if "shapes" in manifest:
-        shapes = load_shapes(folder, manifest["shapes"], shot.textures, shot.warnings, shared)
+        shapes = load_shapes(folder, manifest["shapes"], shot.textures, shot.warnings, shared, tracks)
         shot.shapes, shot.boxes, shot.models, shot.surfaces = shapes.quads, shapes.boxes, shapes.models, shapes.surfaces
 
     if "stencils" in manifest:
-        shot.stencils = load_stencils(manifest["stencils"], shot.warnings)
+        shot.stencils = load_stencils(manifest["stencils"], shot.warnings, tracks)
 
     if "lights" in manifest:
-        lights = load_lights(folder, manifest["lights"], shot.warnings, shared)
+        lights = load_lights(folder, manifest["lights"], shot.warnings, shared, tracks)
         shot.lights, shot.pixel_grids = lights.spots, lights.pixel_grids
 
     if "matte" in manifest:
@@ -1411,6 +1554,43 @@ def plate_frames_by_frame(shot: Shot, plate_rate: float = 0.0) -> list:
     record's frame: the index of the camera record records_by_frame gives for it."""
     held = _hold_by_frame(frame_numbers(shot, plate_rate), list(range(len(shot.frames))), first_frame=1)
     return [index for _, index in held]
+
+
+def held_lens_values(lens: ShotLens, plate_frames: list) -> list:
+    """(focus_distance, aperture_diameter_mm) for each plate frame index given: those of the
+    latest key on or before that frame, or the lens's own two values when it has no keys."""
+    if not lens.keys:
+        return [(lens.focus_distance, lens.aperture_diameter_mm)] * len(plate_frames)
+    held = []
+    for plate_frame in plate_frames:
+        current = lens.keys[0]
+        for key in lens.keys:
+            if key[0] > plate_frame:
+                break
+            current = key
+        held.append((current[1], current[2]))
+    return held
+
+
+def lens_by_frame(shot: Shot, plate_rate: float = 0.0) -> list:
+    """The (focus_distance, aperture_diameter_mm) in view on each Blender frame, from frame 1
+    to the last record's frame. A lens key's plate frame is the camera record of that index,
+    so the lens changes on the frame the plate shows the change, and a frame on which the
+    plate repeats holds the lens as the camera holds its pose."""
+    return held_lens_values(shot.lens, plate_frames_by_frame(shot, plate_rate))
+
+
+def track_records(track: list, plate_frames: list) -> list:
+    """A track's matrix for each plate frame index given. A plate frame past the track's last
+    record reads the last record."""
+    last = len(track) - 1
+    return [track[min(max(plate_frame, 0), last)] for plate_frame in plate_frames]
+
+
+def track_by_frame(shot: Shot, track: list, plate_rate: float = 0.0) -> list:
+    """A track's matrix in view on each Blender frame, from frame 1 to the last record's
+    frame: the record of the plate frame the camera is keyed on for that frame."""
+    return track_records(track, plate_frames_by_frame(shot, plate_rate))
 
 
 def light_keys_by_frame(shot: Shot, light: ShotLight, plate_rate: float = 0.0):
