@@ -2,7 +2,9 @@
 
 import json
 import math
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mikanxr_blender
 import convert  # noqa: E402
 import shot as shot_module  # noqa: E402
 import synthetic_shot  # noqa: E402
+import wav  # noqa: E402
 
 
 def test_loads_a_synthetic_shot(tmp_path):
@@ -392,7 +395,7 @@ def _stem(sample_rate, anchors):
 def test_a_stem_on_its_nominal_rate_has_no_offset():
     stem = _stem(48000, [(0, 0), (48000, 1000000), (96000, 2000000)])
     assert shot_module.stem_measured_rate(stem) == pytest.approx(48000.0)
-    assert shot_module.stem_offset_ms(stem, 60000000) == pytest.approx(0.0, abs=1.0e-9)
+    assert convert.stem_offset_ms(stem.anchors, 48000, 60000000) == pytest.approx(0.0, abs=1.0e-9)
 
 
 def test_a_slow_device_puts_its_sound_before_the_picture():
@@ -400,24 +403,168 @@ def test_a_slow_device_puts_its_sound_before_the_picture():
     stem = _stem(96000, [(0, 0), (96000, 1000021), (192000, 2000042)])
     assert shot_module.stem_measured_rate(stem) == pytest.approx(96000.0 / 1.000021)
     # After a minute the device has made 21 parts in a million fewer frames than nominal
-    assert shot_module.stem_offset_ms(stem, 60000000) == pytest.approx(-60000.0 * 21.0e-6 / 1.000021, abs=1.0e-6)
+    assert convert.stem_offset_ms(stem.anchors, 96000, 60000000) == pytest.approx(-60000.0 * 21.0e-6 / 1.000021, abs=1.0e-6)
 
 
 def test_a_fast_device_puts_its_sound_after_the_picture():
-    stem = _stem(48000, [(0, 0), (48048, 1000000)])
-    assert shot_module.stem_offset_ms(stem, 10000000) == pytest.approx(10.0)
+    assert convert.stem_offset_ms([(0, 0), (48048, 1000000)], 48000, 10000000) == pytest.approx(10.0)
 
 
 def test_a_first_anchor_off_zero_carries_into_the_offset():
     # Stem frame 0 was captured 5 ms into the plate, on a device that keeps its nominal rate
-    stem = _stem(48000, [(0, 5000), (48000, 1005000)])
-    assert shot_module.stem_offset_ms(stem, 10000000) == pytest.approx(-5.0)
+    assert convert.stem_offset_ms([(0, 5000), (48000, 1005000)], 48000, 10000000) == pytest.approx(-5.0)
 
 
 def test_a_stem_with_one_anchor_has_no_measured_rate():
     stem = _stem(48000, [(0, 0)])
     assert shot_module.stem_measured_rate(stem) is None
-    assert shot_module.stem_offset_ms(stem, 1000000) is None
+    with pytest.raises(ValueError):
+        convert.stem_frame_at_plate_time(stem.anchors, 1000000)
+    with pytest.raises(ValueError):
+        convert.plate_time_at_stem_frame(stem.anchors, 48000)
+
+
+# A device 0.1 percent fast for two seconds, then 0.05 percent slow for two
+TWO_SLOPE_ANCHORS = [(0, 0), (48048, 1000000), (96096, 2000000), (144072, 3000000), (192048, 4000000)]
+
+
+def test_the_anchor_map_is_straight_between_anchors():
+    for frame, time in TWO_SLOPE_ANCHORS:
+        assert convert.plate_time_at_stem_frame(TWO_SLOPE_ANCHORS, frame) == pytest.approx(time, abs=1.0e-6)
+        assert convert.stem_frame_at_plate_time(TWO_SLOPE_ANCHORS, time) == pytest.approx(frame, abs=1.0e-6)
+    # Half way along a segment of each slope
+    assert convert.stem_frame_at_plate_time(TWO_SLOPE_ANCHORS, 500000) == pytest.approx(24024.0)
+    assert convert.stem_frame_at_plate_time(TWO_SLOPE_ANCHORS, 2500000) == pytest.approx(96096.0 + 23988.0)
+    assert convert.plate_time_at_stem_frame(TWO_SLOPE_ANCHORS, 24024) == pytest.approx(500000.0)
+    assert convert.plate_time_at_stem_frame(TWO_SLOPE_ANCHORS, 96096 + 23988) == pytest.approx(2500000.0)
+
+
+def test_the_anchor_map_runs_past_its_ends_on_the_end_slopes():
+    # Past the last anchor on the slow slope, 47976 frames a second
+    assert convert.stem_frame_at_plate_time(TWO_SLOPE_ANCHORS, 6000000) == pytest.approx(192048.0 + 2 * 47976.0)
+    assert convert.plate_time_at_stem_frame(TWO_SLOPE_ANCHORS, 192048 + 47976) == pytest.approx(5000000.0)
+    # Before the first on the fast slope, 48048 frames a second
+    assert convert.stem_frame_at_plate_time(TWO_SLOPE_ANCHORS, -1000000) == pytest.approx(-48048.0)
+    assert convert.plate_time_at_stem_frame(TWO_SLOPE_ANCHORS, -24024) == pytest.approx(-500000.0)
+
+
+def test_the_anchor_map_and_its_inverse_undo_each_other():
+    for time in (-750000, 0, 1, 999999, 1000000, 1234567, 2000001, 3999999, 4000000, 9000000):
+        frame = convert.stem_frame_at_plate_time(TWO_SLOPE_ANCHORS, time)
+        assert convert.plate_time_at_stem_frame(TWO_SLOPE_ANCHORS, frame) == pytest.approx(time, abs=1.0e-6)
+
+
+def test_anchors_covering_a_span_add_an_end_on_each_end_slope():
+    covering = convert.anchors_covering(TWO_SLOPE_ANCHORS[1:], 0.0, 5000000.0)
+    assert covering[0] == pytest.approx((0.0, 0.0), abs=1.0e-6)
+    assert covering[-1] == pytest.approx((192048.0 + 47976.0, 5000000.0))
+    assert covering[1:-1] == [(float(frame), float(time)) for frame, time in TWO_SLOPE_ANCHORS[1:]]
+    # A span the anchors already cover adds nothing
+    assert len(convert.anchors_covering(TWO_SLOPE_ANCHORS, 0.0, 4000000.0)) == len(TWO_SLOPE_ANCHORS)
+
+
+def test_the_worst_offset_of_a_stem_can_be_inside_it():
+    # 2 ms after the picture two seconds in, and back to 1 ms after it at the stem's end
+    assert convert.stem_offset_ms(TWO_SLOPE_ANCHORS, 48000, 4000000) == pytest.approx(1.0)
+    assert convert.stem_worst_offset_ms(TWO_SLOPE_ANCHORS, 48000, 192048) == pytest.approx(2.0)
+    # A stem that ends before the turn has its worst at its end
+    assert convert.stem_worst_offset_ms(TWO_SLOPE_ANCHORS, 48000, 48048) == pytest.approx(1.0)
+    # A slow device's worst offset is before the picture, and keeps its sign
+    assert convert.stem_worst_offset_ms([(0, 0), (47952, 1000000)], 48000, 479520) == pytest.approx(-10.0)
+
+
+def test_a_corrected_stem_runs_from_plate_zero_to_the_stems_end():
+    assert convert.stem_end_time_us(TWO_SLOPE_ANCHORS, 192048) == pytest.approx(4000000.0)
+    assert convert.corrected_stem_frame_count(TWO_SLOPE_ANCHORS, 48000, 192048) == 192000
+    # The stem runs a second past its last anchor, on the slow slope
+    assert convert.corrected_stem_frame_count(TWO_SLOPE_ANCHORS, 48000, 192048 + 47976) == 240000
+    # A stem whose first frame is 5 ms into the plate starts with that much silence
+    assert convert.corrected_stem_frame_count([(0, 5000), (48000, 1005000)], 48000, 48000) == 48240
+
+
+def _write_wav(path, layout, frame_count, rf64=None):
+    data = bytes(range(256)) * (frame_count * layout.frame_bytes // 256 + 1)
+    data = data[: frame_count * layout.frame_bytes]
+    path.write_bytes(wav.header(layout, frame_count, rf64) + data + (b"\0" if len(data) % 2 else b""))
+    return data
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        wav.WavLayout(48000, 2, 16, False),
+        wav.WavLayout(44100, 1, 24, False),
+        wav.WavLayout(96000, 2, 32, False),
+        wav.WavLayout(96000, 2, 32, True),
+        wav.WavLayout(48000, 6, 24, False, extensible=True, channel_mask=0x3F),
+        wav.WavLayout(96000, 2, 32, True, extensible=True, channel_mask=0x3),
+    ],
+)
+@pytest.mark.parametrize("rf64", [False, True])
+def test_a_wav_header_reads_back_as_written(tmp_path, layout, rf64):
+    path = tmp_path / "stem.wav"
+    data = _write_wav(path, layout, 101, rf64)
+    found = wav.read_layout(path)
+    assert (found.sample_rate, found.channel_count, found.bits, found.is_float) == (
+        layout.sample_rate, layout.channel_count, layout.bits, layout.is_float,
+    )
+    assert (found.extensible, found.channel_mask) == (layout.extensible, layout.channel_mask)
+    assert found.frame_count == 101
+    assert path.read_bytes()[found.data_offset : found.data_offset + len(data)] == data
+    assert path.read_bytes()[:4] == (b"RF64" if rf64 else b"RIFF")
+
+
+def test_a_wav_header_is_rf64_only_past_what_riff_holds():
+    layout = wav.WavLayout(96000, 2, 32, True)
+    assert wav.header(layout, 1000)[:4] == b"RIFF"
+    assert wav.header(layout, (1 << 32) // 8)[:4] == b"RF64"
+
+
+def test_the_standard_library_reads_a_pcm_header_written_here(tmp_path):
+    import wave
+
+    path = tmp_path / "stem.wav"
+    _write_wav(path, wav.WavLayout(48000, 2, 16, False), 77)
+    with wave.open(str(path), "rb") as handle:
+        assert (handle.getnchannels(), handle.getsampwidth(), handle.getframerate(), handle.getnframes()) == (2, 2, 48000, 77)
+
+
+def test_reads_the_layout_of_the_synthetic_stems(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot")
+    for label, _, sample_rate, channel_count, frame_count in synthetic_shot.AUDIO_STEMS:
+        found = wav.read_layout(folder / "audio" / f"{label}.wav")
+        assert (found.sample_rate, found.channel_count, found.bits, found.is_float) == (sample_rate, channel_count, 16, False)
+        assert found.frame_count == frame_count and not found.extensible
+
+
+def test_a_wav_whose_data_size_was_never_filled_in_is_read_to_its_end(tmp_path):
+    path = tmp_path / "stem.wav"
+    layout = wav.WavLayout(48000, 2, 16, False)
+    head = bytearray(wav.header(layout, 0))
+    head[-4:] = b"\xff\xff\xff\xff"
+    path.write_bytes(bytes(head) + bytes(4 * 50))
+    assert wav.read_layout(path).frame_count == 50
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        (b"not a wav", "is not a WAV file"),
+        (b"RIFF\x04\x00\x00\x00WAVE", "no format chunk"),
+        (b"RIFF\x00\x00\x00\x00WAVEdata\x00\x00\x00\x00", "no format chunk before its data"),
+        (wav.header(wav.WavLayout(48000, 2, 16, False), 0)[:-8], "no data chunk"),
+        # 8 bit PCM, and 64 bit float
+        (b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\xbb\x00\x00\x80\xbb\x00\x00\x01\x00\x08\x00", "is not read"),
+        (b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x03\x00\x01\x00\x80\xbb\x00\x00\x00\xdc\x05\x00\x08\x00\x40\x00", "is not read"),
+        # A block size that is not the channels times the sample size
+        (b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x80\xbb\x00\x00\x00\xee\x02\x00\x02\x00\x10\x00", "does not add up"),
+    ],
+)
+def test_refuses_a_file_that_is_not_a_stems_kind_of_wav(tmp_path, content, message):
+    path = tmp_path / "stem.wav"
+    path.write_bytes(content)
+    with pytest.raises(wav.WavError, match=message):
+        wav.read_layout(path)
 
 
 def test_the_imported_model_faces_blender_minus_y():
@@ -1344,3 +1491,464 @@ def test_toon_band_factor_is_1_for_a_lobe_as_wide_as_the_hemisphere():
     assert convert.toon_band_factor(1.0, 0.0) == pytest.approx(1.0)
     assert convert.toon_band_factor(0.9, 0.5) == pytest.approx(1.0)
     assert convert.toon_band_factor(0.5, 0.0) == pytest.approx(1.0 - math.cos(math.pi / 4.0))
+
+
+def _content_shot(tmp_path, change=None, change_lights=None):
+    """A synthetic shot with the quads, the surfaces, the lights and the scene content.
+    change edits shot.json and change_lights edits lights.json before the load."""
+    folder = synthetic_shot.write_synthetic_shot(
+        tmp_path / "shot", with_shapes=True, with_surfaces=True, with_lights=True, with_content=True
+    )
+    if change is not None:
+        _rewrite_manifest(folder, change)
+    if change_lights is not None:
+        path = folder / "lights.json"
+        table = json.loads(path.read_text(encoding="utf-8"))
+        change_lights(table)
+        path.write_text(json.dumps(table), encoding="utf-8")
+    return shot_module.load_shot(folder)
+
+
+# Where the content's shapes and grids start in their blocks
+FIRST_BOX = len(synthetic_shot.SHAPES) + len(synthetic_shot.SURFACES)
+FIRST_MODEL = FIRST_BOX + len(synthetic_shot.BOXES)
+FIRST_GRID = len(synthetic_shot.LIGHTS)
+
+
+def test_content_leaves_the_quads_the_surfaces_and_the_spots_as_they_were(tmp_path):
+    shot = _content_shot(tmp_path)
+    plain = _surfaces_shot(tmp_path / "plain")
+    assert [shape.name for shape in shot.shapes] == [shape.name for shape in plain.shapes]
+    assert [surface.name for surface in shot.surfaces] == [surface.name for surface in plain.surfaces]
+    assert [light.name for light in shot.lights] == ["LIGHT_gen_0", "LIGHT_gen_1"]
+
+
+def test_loads_the_synthetic_boxes(tmp_path):
+    shot = _content_shot(tmp_path)
+    assert [box.name for box in shot.boxes] == [name for name, *_ in synthetic_shot.BOXES]
+    first = shot.boxes[0]
+    assert (first.size_x, first.size_y, first.size_z) == (0.2, 0.3, 0.4)
+    assert first.local_to_world == synthetic_shot.content_local_to_world(0)
+    assert (first.casts_shadow, first.material, first.sampler, first.texture) == (
+        True,
+        "shapePT",
+        "rgbaTexture",
+        "SRC_Browser",
+    )
+    assert shot.boxes[1].casts_shadow is False
+    assert (shot.boxes[2].texture, shot.boxes[2].material) == (None, "")
+
+
+def test_loads_the_synthetic_model_shapes(tmp_path):
+    shot = _content_shot(tmp_path)
+    # The model with no mesh is skipped, and the one whose file is missing still loads
+    assert [model.name for model in shot.models] == ["SHP_Statue", "SHP_Billboard", "SHP_Idol"]
+    statue, billboard, idol = shot.models
+    assert statue.mesh_path == (shot.folder / "meshes" / "statue.glb").resolve() and statue.mesh_path.is_file()
+    assert statue.local_to_world == synthetic_shot.content_local_to_world(len(synthetic_shot.BOXES))
+    assert (statue.casts_shadow, statue.texture, statue.material) == (False, None, "")
+    assert (billboard.casts_shadow, billboard.texture, billboard.sampler) == (True, "SRC_Browser", "rgbaTexture")
+    assert not idol.mesh_path.exists()
+    assert any("'SHP_Relic' is skipped" in w and "no mesh" in w for w in shot.warnings)
+
+
+def test_a_quad_follows_casts_shadow_and_casts_none_without_the_key(tmp_path):
+    shot = _content_shot(tmp_path, lambda m: m["shapes"][0].update(casts_shadow=True))
+    assert shot.shapes[0].casts_shadow is True and shot.shapes[1].casts_shadow is False
+
+
+def test_a_box_and_a_model_cast_no_shadow_without_the_key(tmp_path):
+    def change(manifest):
+        manifest["shapes"][FIRST_BOX].pop("casts_shadow")
+        manifest["shapes"][FIRST_MODEL + 1].pop("casts_shadow")
+
+    shot = _content_shot(tmp_path, change)
+    assert shot.boxes[0].casts_shadow is False and shot.models[1].casts_shadow is False
+
+
+def test_loads_the_synthetic_stencils(tmp_path):
+    shot = _content_shot(tmp_path)
+    assert [stencil.name for stencil in shot.stencils] == ["STN_Window", "STN_Door", "STN_Desk", "STN_Shelf"]
+    window, door, desk, shelf = shot.stencils
+    assert (window.kind, window.size, window.double_sided, window.cull_mode) == ("quad", (1.2, 0.8), False, "zAxis")
+    assert window.local_to_world == synthetic_shot.stencil_local_to_world(0)
+    assert (door.double_sided, door.cull_mode) == (True, "none")
+    assert (desk.kind, desk.size, desk.cull_mode) == ("box", (0.5, 0.25, 0.3), "xAxis")
+    assert shelf.cull_mode == "none"
+    assert any("'STN_Pipe' is skipped" in w and "'cylinder'" in w for w in shot.warnings)
+
+
+def test_a_mesh_carries_its_cull_mode(tmp_path):
+    assert _content_shot(tmp_path).meshes[0].cull_mode == synthetic_shot.MESH_CULL_MODE
+    plain = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "plain"))
+    assert plain.meshes[0].cull_mode == "none"
+
+
+def test_the_content_is_optional(tmp_path):
+    shot = _surfaces_shot(tmp_path)
+    assert shot.boxes == [] and shot.models == [] and shot.stencils == [] and shot.pixel_grids == []
+
+
+def test_an_empty_stencils_block_loads(tmp_path):
+    assert _content_shot(tmp_path, lambda m: m.update(stencils=[])).stencils == []
+
+
+def test_a_version_2_shot_of_a_recording_shares_its_model_mesh(tmp_path):
+    folder = synthetic_shot.write_synthetic_recording(
+        tmp_path / "recording", with_shapes=True, with_surfaces=True, with_lights=True, with_content=True
+    )
+    shots = [shot_module.load_shot(entry.folder) for entry in shot_module.load_recording(folder).shots]
+    meshes = [shot.models[0].mesh_path for shot in shots]
+    assert meshes[0] == meshes[1] and meshes[0].parent == (folder / "shared" / "meshes").resolve()
+    assert meshes[0].is_file() and meshes[0] != shots[0].surfaces[0].mesh_path
+    # Each shot's grid image has a row per frame of its own
+    assert [shot.pixel_grids[0].image_rows for shot in shots] == [shot.frame_count for shot in shots]
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda m: m["shapes"][FIRST_BOX].pop("size_y"), f"shape {FIRST_BOX} has no valid 'size_y'"),
+        (lambda m: m["shapes"][FIRST_BOX].update(size_z=0), f"shape {FIRST_BOX} has no valid 'size_z'"),
+        (lambda m: m["shapes"][FIRST_BOX].update(casts_shadow="no"), "'casts_shadow' is not true or false"),
+        (lambda m: m["shapes"][FIRST_BOX].pop("transform"), "no 'transform'"),
+        (lambda m: m["shapes"][FIRST_MODEL].update(mesh=""), "empty member"),
+        (lambda m: m["shapes"][FIRST_MODEL].update(mesh="../../outside.glb"), "outside the shot folder"),
+        (lambda m: m["shapes"][FIRST_MODEL].update(transform=[0.0] * 9), "16 numbers"),
+        (lambda m: m.update(stencils={}), "'stencils' is not a list"),
+        (lambda m: m["stencils"].append(1), "stencil 5 is malformed"),
+        (lambda m: m["stencils"][0].update(name=""), "stencil 0 has no valid 'name'"),
+        (lambda m: m["stencils"][0].update(width=0.0), "stencil 0 has no valid 'width'"),
+        (lambda m: m["stencils"][2].pop("size_z"), "stencil 2 has no valid 'size_z'"),
+        (lambda m: m["stencils"][0].update(double_sided=1), "'double_sided' is not true or false"),
+        (lambda m: m["stencils"][0].update(cull_mode=2), "stencil 0 'cull_mode' is not a name"),
+        (lambda m: m["stencils"][0].pop("transform"), "no 'transform'"),
+        (lambda m: m["meshes"][0].update(cull_mode=[]), "mesh 0 'cull_mode' is not a name"),
+    ],
+)
+def test_refuses_malformed_content(tmp_path, change, message):
+    with pytest.raises(shot_module.ShotError, match=message):
+        _content_shot(tmp_path, change)
+
+
+def test_loads_the_synthetic_pixel_grids(tmp_path):
+    shot = _content_shot(tmp_path)
+    assert [grid.name for grid in shot.pixel_grids] == ["GRID_Panel", "GRID_Strip"]
+    panel = shot.pixel_grids[0]
+    assert (panel.columns, panel.rows) == (4, 3)
+    assert panel.pixel_size_mm == (30.0, 20.0, 10.0) and panel.pixel_separation_mm == (40.0, 35.0)
+    assert (panel.max_wattage, panel.lumens_per_watt) == (0.3, 83.0)
+    assert panel.local_to_world == synthetic_shot.pixel_grid_local_to_world(0)
+    assert panel.pixels_path == (shot.folder / "lights" / "GRID_Panel.png").resolve()
+    assert panel.image_rows == synthetic_shot.FRAME_COUNT
+    assert not any("'GRID_Panel'" in w for w in shot.warnings)
+
+
+def test_a_pixel_grid_whose_image_is_short_is_built_with_a_warning(tmp_path):
+    shot = _content_shot(tmp_path)
+    strip = shot.pixel_grids[1]
+    assert strip.image_rows == synthetic_shot.FRAME_COUNT - 1
+    assert any("'GRID_Strip'" in w and "4 rows" in w and "5 frames" in w for w in shot.warnings)
+
+
+def test_a_pixel_grid_whose_image_is_missing_or_of_another_width_is_skipped_with_a_warning(tmp_path):
+    shot = _content_shot(tmp_path)
+    assert any("'GRID_Lost' is skipped" in w and "missing" in w for w in shot.warnings)
+    assert any("'GRID_Wrong' is skipped" in w and "3 by 5" in w and "4 wide" in w for w in shot.warnings)
+
+
+def test_a_pixel_grid_whose_image_is_not_a_png_is_skipped_with_a_warning(tmp_path):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_lights=True, with_content=True)
+    (folder / "lights" / "GRID_Panel.png").write_bytes(b"not a picture at all, however long it is")
+    shot = shot_module.load_shot(folder)
+    assert [grid.name for grid in shot.pixel_grids] == ["GRID_Strip"]
+    assert any("'GRID_Panel' is skipped" in w and "not a PNG" in w for w in shot.warnings)
+
+
+def test_png_size_reads_the_header(tmp_path):
+    path = tmp_path / "image.png"
+    synthetic_shot.write_png(path, 7, 3, lambda x, y: (x, y, 0))
+    assert shot_module.png_size(path) == (7, 3)
+    assert shot_module.png_size(tmp_path / "absent.png") is None
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda t: t["lights"][FIRST_GRID].update(columns=0), "has no valid 'columns'"),
+        (lambda t: t["lights"][FIRST_GRID].update(rows=1.5), "has no valid 'rows'"),
+        (lambda t: t["lights"][FIRST_GRID].update(pixel_size_mm=[30.0, 20.0]), "'pixel_size_mm' is not a list of 3"),
+        (lambda t: t["lights"][FIRST_GRID].update(pixel_size_mm=[30.0, 0.0, 1.0]), "not a number above 0"),
+        (lambda t: t["lights"][FIRST_GRID].update(pixel_separation_mm=40.0), "'pixel_separation_mm' is not a list of 2"),
+        (lambda t: t["lights"][FIRST_GRID].update(max_wattage=-1.0), "has no valid 'max_wattage'"),
+        (lambda t: t["lights"][FIRST_GRID].pop("lumens_per_watt"), "has no valid 'lumens_per_watt'"),
+        (lambda t: t["lights"][FIRST_GRID].pop("transform"), "no 'transform'"),
+        (lambda t: t["lights"][FIRST_GRID].pop("pixels"), "empty member"),
+        (lambda t: t["lights"][FIRST_GRID].update(pixels="../../outside.png"), "outside the shot folder"),
+    ],
+)
+def test_refuses_a_malformed_pixel_grid(tmp_path, change, message):
+    with pytest.raises(shot_module.ShotError, match=message):
+        _content_shot(tmp_path, change_lights=change)
+
+
+# The format's table of a box's faces: face, the picture's top edge, the picture's left edge
+BOX_FACE_TABLE = [
+    ("+X", "+Z", "-Y"),
+    ("-X", "-Z", "-Y"),
+    ("+Y", "+X", "-Z"),
+    ("-Y", "+X", "+Z"),
+    ("+Z", "+Y", "-X"),
+    ("-Z", "+Y", "+X"),
+]
+
+
+def _axis(name):
+    sign = 1.0 if name[0] == "+" else -1.0
+    return tuple(sign if "XYZ"[axis] == name[1] else 0.0 for axis in range(3))
+
+
+def _dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def test_box_faces_lay_the_picture_on_as_the_format_states():
+    sizes = (0.2, 0.3, 0.4)
+    faces = convert.box_faces(*sizes)
+    assert len(faces) == len(BOX_FACE_TABLE)
+    for corners, (face, top, left) in zip(faces, BOX_FACE_TABLE):
+        normal, top, left = _axis(face), _axis(top), _axis(left)
+        assert [uv for _, uv in corners] == [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        for position, (u, v) in corners:
+            half = [size * 0.5 for size in sizes]
+            # On the face, at the picture's top or bottom edge and its left or right edge
+            assert _dot(position, normal) == pytest.approx(abs(_dot(half, normal)))
+            assert _dot(position, top) == pytest.approx((1.0 if v == 1.0 else -1.0) * abs(_dot(half, top)))
+            assert _dot(position, left) == pytest.approx((1.0 if u == 0.0 else -1.0) * abs(_dot(half, left)))
+
+
+def test_box_faces_wind_outward_and_show_no_picture_mirrored():
+    for corners in convert.box_faces(0.2, 0.3, 0.4):
+        (p0, _), (p1, _), (p2, _), _ = corners
+        right = tuple(b - a for a, b in zip(p0, p1))
+        up = tuple(b - a for a, b in zip(p1, p2))
+        normal = synthetic_shot._cross(right, up)
+        # Counter-clockwise from outside: u to the right and v up, seen against the normal
+        assert _dot(normal, p0) > 0.0
+
+
+def test_the_plus_z_face_of_a_box_is_a_quad_of_its_size():
+    face = convert.box_faces(0.4, 0.3, 0.2)[4]
+    for (position, uv), (quad_position, quad_uv) in zip(face, convert.quad_corners(0.4, 0.3)):
+        _assert_points_close(position, (quad_position[0], quad_position[1], 0.1))
+        assert uv == quad_uv
+
+
+def test_pixel_grid_centres_run_columns_along_plus_x_and_rows_along_minus_y():
+    columns, rows, separation = 8, 4, (40.0, 30.0)
+    for row in range(rows):
+        for column in range(columns):
+            # The format's formula, in millimeters
+            expected = ((column - (columns - 1) / 2) * 40.0, -(row - (rows - 1) / 2) * 30.0, 0.0)
+            found = convert.pixel_grid_pixel_center(column, row, columns, rows, separation)
+            _assert_points_close(found, tuple(value / 1000.0 for value in expected))
+    # Column 0 is at the left and row 0 at the top, seen from +Z
+    first = convert.pixel_grid_pixel_center(0, 0, columns, rows, separation)
+    assert first[0] == pytest.approx(-0.14) and first[1] == pytest.approx(0.045)
+
+
+def test_pixel_grid_faces_are_in_image_order_at_the_pixel_size():
+    columns, rows = 4, 3
+    faces = convert.pixel_grid_faces(columns, rows, (30.0, 20.0, 10.0), (40.0, 35.0))
+    assert len(faces) == columns * rows
+    for index, (corners, u) in enumerate(faces):
+        column, row = index % columns, index // columns
+        centre = convert.pixel_grid_pixel_center(column, row, columns, rows, (40.0, 35.0))
+        _assert_points_close(tuple(sum(c[axis] for c in corners) / 4.0 for axis in range(3)), centre)
+        assert max(c[0] for c in corners) - min(c[0] for c in corners) == pytest.approx(0.03)
+        assert max(c[1] for c in corners) - min(c[1] for c in corners) == pytest.approx(0.02)
+        # The centre of image column index, of columns * rows
+        assert u == pytest.approx((index + 0.5) / 12.0)
+        assert int(u * 12) == index
+        # Counter-clockwise seen from +Z
+        (x0, y0, _), (x1, y1, _), (x2, y2, _) = corners[:3]
+        assert (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1) > 0.0
+
+
+def test_pixel_grid_row_v_reads_the_centre_of_the_plate_frames_row_from_the_top():
+    image_rows = 103
+    for plate_frame in (0, 1, 52, 60, 102):
+        v = convert.pixel_grid_row_v(plate_frame, image_rows)
+        # Blender's v runs up from the image's bottom row, and the first frame is the top row
+        row_from_top = (1.0 - v) * image_rows
+        assert row_from_top == pytest.approx(plate_frame + 0.5)
+    assert convert.pixel_grid_row_v(0, image_rows) > convert.pixel_grid_row_v(1, image_rows)
+    # A plate frame the image has no row for reads the last row
+    assert convert.pixel_grid_row_v(500, image_rows) == convert.pixel_grid_row_v(102, image_rows)
+
+
+def test_pixel_grid_emission_strength_spreads_one_leds_lumens_over_its_face():
+    strength = convert.pixel_grid_emission_strength(0.3, 83.0, (30.0, 30.0, 10.0))
+    assert strength == pytest.approx(0.3 * 83.0 / 683.0 * convert.LIGHT_STRENGTH_SCALE / (math.pi * 0.03 * 0.03))
+    assert strength == pytest.approx(90.26, abs=0.01)
+    # A quarter of the area is four times the strength, for the same lumens
+    assert convert.pixel_grid_emission_strength(0.3, 83.0, (15.0, 15.0, 10.0)) == pytest.approx(4.0 * strength)
+
+
+def test_a_pixel_and_a_spot_light_of_the_same_lumens_send_the_same_flux():
+    strength = convert.pixel_grid_emission_strength(0.3, 83.0, (30.0, 30.0, 10.0))
+    # A face of strength S and area A, emitting from one side, sends pi S A of Blender's watts
+    face_watts = math.pi * strength * 0.03 * 0.03
+    for cone_angle in (30.0, 90.0, 180.0):
+        _, watts = convert.light_color_and_watts(255, 255, 255, 0.3, 83.0, cone_angle)
+        # The cone keeps its share of the point light the spot is cut from
+        in_the_cone = watts * (1.0 - math.cos(math.radians(cone_angle) / 2.0)) / 2.0
+        assert face_watts == pytest.approx(in_the_cone)
+
+
+def test_plate_frames_by_frame_holds_a_repeated_plate_frame(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
+    rate = shot_module.nominal_frame_rate(shot)
+    assert shot_module.plate_frames_by_frame(shot, rate) == [0, 1, 2, 3, 4]
+    # The plate holds its second frame for two frames more
+    for frame in shot.frames[2:]:
+        frame.time_us += round(2.0e6 / rate)
+    assert shot_module.plate_frames_by_frame(shot, rate) == [0, 1, 1, 1, 2, 3, 4]
+    records = shot_module.records_by_frame(shot, rate)
+    assert [shot.frames.index(record) for record in records] == shot_module.plate_frames_by_frame(shot, rate)
+
+
+def _matte_shot(tmp_path, change=None):
+    folder = synthetic_shot.write_synthetic_shot(tmp_path / "shot", with_matte=True)
+    if change is not None:
+        _rewrite_manifest(folder, change)
+    return folder
+
+
+def test_a_shot_without_a_matte_member_has_no_matte(tmp_path):
+    shot = shot_module.load_shot(synthetic_shot.write_synthetic_shot(tmp_path / "shot"))
+    assert shot.matte is None and not shot.warnings
+
+
+def test_loads_the_matte(tmp_path):
+    folder = _matte_shot(tmp_path)
+    shot = shot_module.load_shot(folder)
+    matte = shot.matte
+    assert not shot.warnings
+    assert matte.folder == (folder / "matte").resolve()
+    assert (matte.width, matte.height) == (synthetic_shot.MATTE_WIDTH, synthetic_shot.MATTE_HEIGHT)
+    assert matte.frame_count == synthetic_shot.FRAME_COUNT
+    assert matte.band_px == synthetic_shot.MATTE_BAND_PX
+    assert matte.image_path(0).name == "label_000000.png"
+    assert matte.image_path(4) == (folder / "matte" / "label_000004.png").resolve()
+    assert all(matte.image_path(index).is_file() for index in range(matte.frame_count))
+
+
+def _read_grey_png(path):
+    """The rows of an 8-bit single channel PNG whose rows are not filtered, from the top."""
+    data = path.read_bytes()
+    width, height, depth, color_type = struct.unpack(">IIBB", data[16:26])
+    assert (depth, color_type) == (8, 0)
+    position, packed = 8, b""
+    while position < len(data):
+        (length,) = struct.unpack(">I", data[position : position + 4])
+        if data[position + 4 : position + 8] == b"IDAT":
+            packed += data[position + 8 : position + 8 + length]
+        position += 12 + length
+    raw = zlib.decompress(packed)
+    assert all(raw[row * (width + 1)] == 0 for row in range(height))
+    return [raw[row * (width + 1) + 1 : (row + 1) * (width + 1)] for row in range(height)]
+
+
+def test_the_synthetic_labels_hold_a_removed_and_an_added_rectangle_that_move(tmp_path):
+    shot = shot_module.load_shot(_matte_shot(tmp_path))
+    seen = []
+    for index in range(shot.matte.frame_count):
+        rows = _read_grey_png(shot.matte.image_path(index))
+        removed, added = synthetic_shot.matte_rectangles(index)
+        for rectangle, label in ((removed, shot_module.MATTE_LABEL_REMOVED), (added, shot_module.MATTE_LABEL_ADDED)):
+            first_column, first_row, end_column, end_row = rectangle
+            assert 0 <= first_column < end_column <= shot.matte.width and 0 <= first_row < end_row <= shot.matte.height
+            found = {
+                (column, row) for row, values in enumerate(rows) for column, value in enumerate(values) if value == label
+            }
+            assert found == {
+                (column, row) for row in range(first_row, end_row) for column in range(first_column, end_column)
+            }
+        assert {value for values in rows for value in values} == {
+            shot_module.MATTE_LABEL_REMOVED,
+            shot_module.MATTE_LABEL_KEEP,
+            shot_module.MATTE_LABEL_ADDED,
+        }
+        seen.append((removed, added))
+    assert len(set(seen)) == len(seen)
+
+
+def test_the_synthetic_image_point_is_the_convert_projection():
+    frame = synthetic_shot.camera_frames()[3]
+    world = synthetic_shot.mesh_point_to_world(synthetic_shot.matte_added_point(3))
+    expected = convert.project_to_pixel(frame["matrix"], frame["fx"], frame["fy"], frame["cx"], frame["cy"], world)
+    assert synthetic_shot.image_point(frame, world) == pytest.approx(expected, abs=1.0e-9)
+
+
+def test_a_matte_with_a_missing_image_is_skipped_with_a_warning(tmp_path):
+    folder = _matte_shot(tmp_path)
+    (folder / "matte" / "label_000002.png").unlink()
+    shot = shot_module.load_shot(folder)
+    assert shot.matte is None
+    assert any("matte is skipped" in w and "1 of its 5 images are missing" in w and "label_000002.png" in w for w in shot.warnings)
+
+
+def test_a_matte_whose_folder_is_missing_is_skipped_with_a_warning(tmp_path):
+    shot = shot_module.load_shot(_matte_shot(tmp_path, lambda m: m["matte"].update(folder="labels")))
+    assert shot.matte is None
+    assert any("matte is skipped" in w and "5 of its 5 images are missing" in w for w in shot.warnings)
+
+
+def test_a_matte_image_of_another_size_is_skipped_with_a_warning(tmp_path):
+    folder = _matte_shot(tmp_path)
+    synthetic_shot.write_png(folder / "matte" / "label_000003.png", 48, 36, lambda x, y: (128,), grey=True)
+    shot = shot_module.load_shot(folder)
+    assert shot.matte is None
+    assert any("matte is skipped" in w and "label_000003.png" in w and "48 by 36" in w and "96 by 72" in w for w in shot.warnings)
+
+
+def test_a_matte_whose_member_gives_another_size_is_skipped_with_a_warning(tmp_path):
+    shot = shot_module.load_shot(_matte_shot(tmp_path, lambda m: m["matte"].update(width=1920, height=1440)))
+    assert shot.matte is None
+    assert any("matte is skipped" in w and "1920 by 1440" in w for w in shot.warnings)
+
+
+def test_a_matte_image_that_is_not_a_png_is_skipped_with_a_warning(tmp_path):
+    folder = _matte_shot(tmp_path)
+    (folder / "matte" / "label_000000.png").write_bytes(b"not a picture at all, however long it is")
+    shot = shot_module.load_shot(folder)
+    assert shot.matte is None
+    assert any("matte is skipped" in w and "not a PNG" in w for w in shot.warnings)
+
+
+def test_a_matte_of_fewer_images_than_frames_is_kept_with_a_warning(tmp_path):
+    shot = shot_module.load_shot(_matte_shot(tmp_path, lambda m: m["matte"].update(frame_count=4)))
+    assert shot.matte is not None and shot.matte.frame_count == 4
+    assert any("4 images" in w and "5 frames" in w and "last image" in w for w in shot.warnings)
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (lambda m: m.update(matte="matte"), "malformed matte"),
+        (lambda m: m["matte"].pop("pattern"), "'pattern' is not a file name"),
+        (lambda m: m["matte"].update(pattern="label.png"), "'pattern' is not a file name"),
+        (lambda m: m["matte"].update(pattern="%s_%06d.png"), "'pattern' is not a file name"),
+        (lambda m: m["matte"].update(pattern="../label_%06d.png"), "'pattern' is not a file name"),
+        (lambda m: m["matte"].update(folder="../elsewhere"), "outside the shot folder"),
+        (lambda m: m["matte"].update(folder=""), "names an empty member"),
+        (lambda m: m["matte"].update(width=0), "has no valid 'width'"),
+        (lambda m: m["matte"].update(height=72.5), "has no valid 'height'"),
+        (lambda m: m["matte"].update(frame_count=0), "has no valid 'frame_count'"),
+        (lambda m: m["matte"].update(band_px=-1), "has no valid 'band_px'"),
+    ],
+)
+def test_refuses_a_malformed_matte(tmp_path, change, message):
+    with pytest.raises(shot_module.ShotError, match=message):
+        shot_module.load_shot(_matte_shot(tmp_path, change))

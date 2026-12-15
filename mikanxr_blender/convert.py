@@ -89,6 +89,83 @@ def quad_corners(width, height):
     ]
 
 
+# A box's faces as the editor lays the picture on them: (the face's outward local axis, the
+# axis the picture's top edge is toward, the axis its left edge is toward). Seen from outside
+# the box, no face shows the picture mirrored.
+BOX_FACES = (
+    ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
+    ((-1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, -1.0, 0.0)),
+    ((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+    ((0.0, -1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0)),
+    ((0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)),
+)
+
+
+def box_faces(size_x, size_y, size_z):
+    """A box's six faces in its local space, in the order of BOX_FACES. Each face is its four
+    corners, counter-clockwise seen from outside the box, from the picture's bottom left, each
+    with the image (u, v) it shows, v bottom to top as quad_corners has it. Every face shows
+    the whole picture."""
+    half = (size_x * 0.5, size_y * 0.5, size_z * 0.5)
+    faces = []
+    for normal, top, left in BOX_FACES:
+        corners = []
+        for u, v in ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)):
+            across = 1.0 - 2.0 * u
+            up = 2.0 * v - 1.0
+            position = tuple(
+                (normal[axis] + left[axis] * across + top[axis] * up) * half[axis] for axis in range(3)
+            )
+            corners.append((position, (u, v)))
+        faces.append(corners)
+    return faces
+
+
+def pixel_grid_pixel_center(column, row, columns, rows, pixel_separation_mm):
+    """The centre of a grid's pixel in the grid's own space, in meters. Columns run along
+    local +X and rows along local -Y, the grid centred on its origin, so row 0 is the top row
+    and column 0 the left column seen from local +Z, the side the panel faces."""
+    x = (column - (columns - 1) * 0.5) * pixel_separation_mm[0] * 0.001
+    y = -(row - (rows - 1) * 0.5) * pixel_separation_mm[1] * 0.001
+    return (x, y, 0.0)
+
+
+def pixel_grid_pixel_u(column, row, columns, rows):
+    """The image u of the centre of a grid pixel's column in the grid's image, which is
+    columns * rows wide and holds the pixels row major from the panel's upper left."""
+    return (row * columns + column + 0.5) / (columns * rows)
+
+
+def pixel_grid_row_v(plate_frame, image_rows):
+    """The image v, up from the bottom as Blender has it, of the centre of the row a grid's
+    image holds for a plate frame. The image's top row is the first frame. A plate frame past
+    the last row reads the last row."""
+    row = min(max(plate_frame, 0), image_rows - 1)
+    return 1.0 - (row + 0.5) / image_rows
+
+
+def pixel_grid_faces(columns, rows, pixel_size_mm, pixel_separation_mm):
+    """One face per pixel of a grid, in the grid's own space in meters, in the order of the
+    grid's image: row major from the upper left. Each is (the four corners, counter-clockwise
+    seen from local +Z, the pixel's image u). A face is pixel_size_mm wide and high, on the
+    plane of the pixel centres."""
+    half_x = pixel_size_mm[0] * 0.0005
+    half_y = pixel_size_mm[1] * 0.0005
+    faces = []
+    for row in range(rows):
+        for column in range(columns):
+            x, y, z = pixel_grid_pixel_center(column, row, columns, rows, pixel_separation_mm)
+            corners = [
+                (x - half_x, y - half_y, z),
+                (x + half_x, y - half_y, z),
+                (x + half_x, y + half_y, z),
+                (x - half_x, y + half_y, z),
+            ]
+            faces.append((corners, pixel_grid_pixel_u(column, row, columns, rows)))
+    return faces
+
+
 def srgb_to_linear(value):
     """An sRGB encoded value from 0 to 1 as the linear value Blender reads it as."""
     if value <= 0.04045:
@@ -171,6 +248,28 @@ def light_color_and_watts(red, green, blue, max_wattage, lumens_per_watt, cone_a
     half = spot_size_from_cone_angle(cone_angle_degrees) * 0.5
     watts = lumens / LUMENS_PER_RADIANT_WATT * 2.0 / (1.0 - math.cos(half)) * LIGHT_STRENGTH_SCALE
     return (red / peak, green / peak, blue / peak), watts
+
+
+def pixel_grid_emission_strength(max_wattage, lumens_per_watt, pixel_size_mm):
+    """The Emission strength of a grid pixel's face at full white.
+
+    The emitter spec is taken as one pixel's, an RGB LED of max_wattage * lumens_per_watt
+    lumens at full white. That is a convention of this import: the shot does not say whether
+    the spec is a pixel's or the panel's. The lumens become Blender watts as a spot light's
+    do, without the cone's factor, since the face sends its light where a surface does:
+
+        watts    = max_wattage * lumens_per_watt / LUMENS_PER_RADIANT_WATT * LIGHT_STRENGTH_SCALE
+        strength = watts / (pi * area)
+
+    with area the face's, pixel_size_mm x by y, in square meters. A face of strength S that
+    emits from one side sends pi * S * area of the watts Blender counts a light's power in: a
+    point light of P watts lights a surface a meter away with P / (4 pi), and the face lights
+    one a meter along its normal with S * area. So a pixel and a spot light of the same
+    lumens put the same flux into the scene.
+    """
+    area = pixel_size_mm[0] * 0.001 * pixel_size_mm[1] * 0.001
+    watts = max_wattage * lumens_per_watt / LUMENS_PER_RADIANT_WATT * LIGHT_STRENGTH_SCALE
+    return watts / (math.pi * area)
 
 
 def spot_blend_for_inner_cone(spot_size, inner_cone=SPOT_INNER_CONE):
@@ -289,6 +388,74 @@ def blender_frame_rate(rate):
     """A frame rate as Blender's integer fps and fps_base."""
     fps = max(1, round(rate))
     return fps, fps / rate
+
+
+def _along_anchors(points, x):
+    """y at x on the line through (x, y) points that rise in both, straight between two
+    points and carried past either end on that end's slope."""
+    if len(points) < 2:
+        raise ValueError("An anchor map needs two anchors.")
+    index = 1
+    while index < len(points) - 1 and x >= points[index][0]:
+        index += 1
+    (x0, y0), (x1, y1) = points[index - 1], points[index]
+    return y0 + (x - x0) * (y1 - y0) / (x1 - x0)
+
+
+def plate_time_at_stem_frame(anchors, frame):
+    """The plate time in microseconds at which a frame of an audio stem was captured.
+
+    anchors are the stem's (frame, time_us) pairs, two at least, rising in both. The map is
+    straight between two anchors and runs past the first and the last on the slope of the
+    end segment. The frame may be fractional.
+    """
+    return _along_anchors(anchors, frame)
+
+
+def stem_frame_at_plate_time(anchors, time_us):
+    """The frame of an audio stem, fractional, captured at a plate time in microseconds: the
+    inverse of plate_time_at_stem_frame."""
+    return _along_anchors([(time, frame) for frame, time in anchors], time_us)
+
+
+def anchors_covering(anchors, first_time_us, last_time_us):
+    """The anchors with one more at each end where a span of plate time runs past them, on
+    the end's slope, so a table lookup that does not extrapolate reads the same map."""
+    covering = [(float(frame), float(time)) for frame, time in anchors]
+    if first_time_us < covering[0][1]:
+        covering.insert(0, (stem_frame_at_plate_time(anchors, first_time_us), float(first_time_us)))
+    if last_time_us > covering[-1][1]:
+        covering.append((stem_frame_at_plate_time(anchors, last_time_us), float(last_time_us)))
+    return covering
+
+
+def stem_offset_ms(anchors, sample_rate, time_us):
+    """How far from its picture the sound captured at a plate time is heard, in milliseconds,
+    when the stem plays from plate time 0 at its nominal rate. Positive is sound after
+    picture."""
+    return (stem_frame_at_plate_time(anchors, time_us) / sample_rate - time_us / 1.0e6) * 1000.0
+
+
+def stem_end_time_us(anchors, frame_count):
+    """The plate time at which a stem of frame_count frames ends, one frame past its last."""
+    return plate_time_at_stem_frame(anchors, frame_count)
+
+
+def stem_worst_offset_ms(anchors, sample_rate, frame_count):
+    """The offset of stem_offset_ms that is largest in size over the stem, from plate time 0
+    or the stem's first frame, whichever is later, to the stem's end. The offset is straight
+    between anchors, so the ends and the anchors between them hold the largest."""
+    first = max(0.0, plate_time_at_stem_frame(anchors, 0))
+    last = max(first, stem_end_time_us(anchors, frame_count))
+    offsets = [stem_offset_ms(anchors, sample_rate, first), stem_offset_ms(anchors, sample_rate, last)]
+    offsets += [(frame / sample_rate - time / 1.0e6) * 1000.0 for frame, time in anchors if first < time < last]
+    return max(offsets, key=abs)
+
+
+def corrected_stem_frame_count(anchors, sample_rate, frame_count):
+    """The frames of a stem resampled to its nominal rate along its anchors, from plate
+    time 0 to the stem's end."""
+    return max(0, round(stem_end_time_us(anchors, frame_count) * sample_rate / 1.0e6))
 
 
 def quaternion_from_matrix(m):

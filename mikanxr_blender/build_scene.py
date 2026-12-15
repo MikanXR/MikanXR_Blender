@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
 
-from . import compositor, convert
+from . import compositor, convert, wav
 from .shot import (
+    MANIFEST_NAME,
+    STENCIL_KIND_QUAD,
     Shot,
     ShotAvatar,
     ShotLight,
-    ShotShape,
+    ShotPixelGrid,
+    ShotStencil,
     ShotSurface,
     ShotTexture,
     TEXTURE_LAYOUT_COLOR_ALPHA,
@@ -23,12 +29,17 @@ from .shot import (
     frame_numbers,
     light_keys_by_frame,
     nominal_frame_rate,
+    plate_frames_by_frame,
     records_by_frame,
     stem_measured_rate,
-    stem_offset_ms,
 )
 
 COLLECTION_NAME = "Mikan Shot"
+# The occlusion meshes' own collection, inside the shot's, so a view layer can treat them apart
+MESH_COLLECTION_NAME = "Mikan Shot Meshes"
+# The view layer in which the occlusion meshes neither hide nor catch, for the matte's removed pixels
+MATTE_LAYER_NAME = "Mikan Matte"
+MATTE_IMAGE_NAME = "Mikan Matte Labels"
 CAMERA_NAME = "Mikan Camera"
 WORLD_NAME = "Mikan Environment"
 CATCHER_MATERIAL_NAME = "Mikan Shadow Catcher"
@@ -42,10 +53,29 @@ AVATAR_SHADING_IMPORTED = "IMPORTED"
 # The scene frame that shows the plate's first frame. A texture movie is timed from it too.
 PLATE_FIRST_FRAME = 1
 
-# A quad's plane, and a surface that casts no shadow, are seen by the camera alone. Seen by
-# other rays a plane would shadow and light the catchers, and the Shadow Catcher pass would
-# carry both onto the plate.
+# A shape that casts no shadow is seen by the camera alone. Seen by other rays a picture
+# would shadow and light the catchers, and the Shadow Catcher pass would carry both onto the
+# plate.
 SHAPE_HIDDEN_FROM_RAYS = ("visible_diffuse", "visible_glossy", "visible_transmission", "visible_volume_scatter", "visible_shadow")
+
+# A pixel grid's image holds DMX bytes. They are read straight as power, as a spot light's
+# keys are, so a grid and a spot given the same bytes agree.
+PIXEL_GRID_COLORSPACE = "Non-Color"
+
+# A matte label is a number, not a colour
+MATTE_COLORSPACE = "Non-Color"
+
+# A stem is resampled along its anchors when its sound, played at the nominal rate, is
+# further than this from its picture somewhere along the stem. It is far under a plate frame
+# and under the offset at which sound is heard apart from its picture, and above the scatter
+# of real anchors about a straight line, so a device that keeps its nominal rate is left alone.
+STEM_DRIFT_TOLERANCE_MS = 1.0
+
+# Where the resampled stems go, inside the shot folder
+CORRECTED_STEMS_FOLDER = ("audio", "corrected")
+
+# The frames of a corrected stem worked out at a time, which bounds the memory a long stem takes
+_RESAMPLE_BLOCK_FRAMES = 1 << 18
 
 # Below this the estimate is close to uniform ambient and its key light direction means
 # nothing, so no lamp is made from it
@@ -61,16 +91,31 @@ class ImportReport:
         self.plate_rate = 0.0
         self.camera = None
         self.mesh_roots = []
+        # The collection the occlusion meshes are in, None for a shot without one
+        self.mesh_collection = None
+        # The view layer the matte's removed pixels are rendered in, None when no matte is applied
+        self.matte_layer = None
         self.avatars = []
         # The toon materials, and the MToon material each was made from, in the same order
         self.toon_materials = []
         self.toon_originals = []
         self.sound_strips = []
+        # The resampled files the strips of drifting stems play, written or found
+        self.corrected_stems = []
         # The quads' planes
         self.shapes = []
+        # The boxes' meshes
+        self.boxes = []
+        # The empties that place the model shapes, one per model built
+        self.models = []
         # The surfaces' meshes, one per surface built
         self.surfaces = []
+        # The quad and box stencils' meshes
+        self.stencils = []
+        # The spot lights
         self.lights = []
+        # The pixel grids' panels
+        self.pixel_grids = []
         self.warnings = []
         self.infos = []
 
@@ -100,6 +145,17 @@ def _ensure_collection(scene, name):
     collection = bpy.data.collections.new(name)
     scene.collection.children.link(collection)
     return collection
+
+
+def _layer_collection(layer_collection, collection):
+    """A view layer's own entry for a collection, under the given one."""
+    if layer_collection.collection == collection:
+        return layer_collection
+    for child in layer_collection.children:
+        found = _layer_collection(child, collection)
+        if found is not None:
+            return found
+    return None
 
 
 def _set_fcurve(action, datablock, data_path, index, frames, values, group_name="", interpolation="LINEAR"):
@@ -297,8 +353,12 @@ def _import_gltf(collection, path, name: str, local_to_world, label: str):
 
 def _import_meshes(context, collection, shot: Shot, report: ImportReport, label: str):
     material = None
+    if shot.meshes:
+        # A collection of their own inside the shot's, which the matte's view layer sets apart
+        report.mesh_collection = bpy.data.collections.new(_name(MESH_COLLECTION_NAME, label))
+        collection.children.link(report.mesh_collection)
     for mesh in shot.meshes:
-        root, imported = _import_gltf(collection, mesh.path, mesh.name, mesh.local_to_world, label)
+        root, imported = _import_gltf(report.mesh_collection, mesh.path, mesh.name, mesh.local_to_world, label)
         if root is None:
             report.warn(f"The mesh '{mesh.name}' {imported}.")
             continue
@@ -315,8 +375,57 @@ def _import_meshes(context, collection, shot: Shot, report: ImportReport, label:
                 obj.data.materials.append(material)
 
         report.mesh_roots.append(root)
+        if mesh.cull_mode != "none":
+            report.info(
+                f"The mesh '{mesh.name}' has the cull mode '{mesh.cull_mode}', which the import does not apply: "
+                "it hides and catches shadows from every side."
+            )
 
     context.view_layer.update()
+
+
+def _add_matte(scene, shot: Shot, plate_rate: float, report: ImportReport, label: str):
+    """What the composite's matte branch needs, or None with a line in the report when the
+    labels cannot be loaded: the label images as a sequence, and a second view layer in which
+    the occlusion meshes neither hide what is behind them nor catch a shadow.
+
+    The meshes' collection is indirect only in that layer. They still shade and shadow the
+    rest as in the first layer, so a pixel of either layer is lit alike and the two join
+    without a seam. The quad and box stencils are not in the collection, and hide and catch in
+    both layers, since the matte is built against the meshes alone.
+    """
+    matte = shot.matte
+    try:
+        image = bpy.data.images.load(str(matte.image_path(0)), check_existing=False)
+    except RuntimeError as error:
+        report.warn(f"The occlusion matte is not applied: its images could not be loaded: {error}")
+        return None
+    image.name = _name(MATTE_IMAGE_NAME, label)
+    image.source = "SEQUENCE"
+    image.colorspace_settings.name = MATTE_COLORSPACE
+    image.alpha_mode = "NONE"
+
+    layer = scene.view_layers.new(MATTE_LAYER_NAME)
+    _layer_collection(layer.layer_collection, report.mesh_collection).indirect_only = True
+    for obj in report.mesh_collection.all_objects:
+        if obj.type == "MESH":
+            obj.pass_index = compositor.MESH_PASS_INDEX
+    report.matte_layer = layer
+
+    # The labels follow the plate: each scene frame reads those of the plate frame in view
+    last_image = matte.frame_count - 1
+    plate_frames = [min(plate_frame, last_image) for plate_frame in plate_frames_by_frame(shot, plate_rate)]
+    report.info(
+        f"The occlusion matte is applied through a second view layer, '{layer.name}', which renders the scene's "
+        "own objects a second time. Import without Occlusion Matte to leave it out."
+    )
+    return compositor.Matte(
+        image=image,
+        layer_name=layer.name,
+        plate_frames=plate_frames,
+        # The band is in plate pixels, and the import renders the plate's size
+        band_px=matte.band_px,
+    )
 
 
 def _vrm_addon_present() -> bool:
@@ -831,27 +940,194 @@ def _import_avatars(
         report.avatars.append(armature)
 
 
-def _report_stem_drift(shot: Shot, stem, report: ImportReport):
-    """Says how far the stem's sound is from its picture at the end of the shot."""
-    end_time_us = shot.frames[-1].time_us
-    offset_ms = stem_offset_ms(stem, end_time_us)
-    if offset_ms is None:
-        report.info(f"The audio stem '{stem.label}' has too few anchors to measure its drift against the plate.")
-        return
-    side = "after" if offset_ms >= 0.0 else "before"
-    report.info(
-        f"The audio stem '{stem.label}' ran at {stem_measured_rate(stem):.2f} Hz against a nominal "
-        f"{stem.sample_rate} Hz. Played at the nominal rate, its sound is {abs(offset_ms):.1f} ms {side} "
-        "the picture at the end of the shot."
+def corrected_stem_path(shot: Shot, stem) -> Path:
+    """Where a stem's resampled copy goes: in the shot's own folder, under the stem file's name."""
+    return shot.folder.joinpath(*CORRECTED_STEMS_FOLDER, f"{stem.path.stem}.wav")
+
+
+def _read_stem_frames(handle, layout: wav.WavLayout, first: int, last: int):
+    """Frames first up to last of a stem as float64, one row a frame. A frame outside the
+    stem is silence."""
+    values = np.zeros((last - first, layout.channel_count))
+    start, stop = max(first, 0), min(last, layout.frame_count)
+    if stop <= start:
+        return values
+    handle.seek(layout.data_offset + start * layout.frame_bytes)
+    raw = handle.read((stop - start) * layout.frame_bytes)
+    if len(raw) != (stop - start) * layout.frame_bytes:
+        raise OSError("the stem's file ends before its last frame")
+    if layout.is_float:
+        samples = np.frombuffer(raw, np.dtype("<f4"))
+    elif layout.bits == 24:
+        parts = np.frombuffer(raw, np.uint8).reshape(-1, 3).astype(np.int32)
+        samples = ((parts[:, 0] | parts[:, 1] << 8 | parts[:, 2] << 16) ^ 0x800000) - 0x800000
+    else:
+        samples = np.frombuffer(raw, np.dtype(f"<i{layout.bits // 8}"))
+    values[start - first : stop - first] = samples.reshape(-1, layout.channel_count)
+    return values
+
+
+def _encode_stem_frames(values, layout: wav.WavLayout) -> bytes:
+    """Rows of frames as the bytes of the layout's sample format. An integer sample is
+    rounded and held inside its range."""
+    if layout.is_float:
+        return values.astype(np.dtype("<f4")).tobytes()
+    limit = 1 << (layout.bits - 1)
+    whole = np.clip(np.rint(values), -limit, limit - 1)
+    if layout.bits != 24:
+        return whole.astype(np.dtype(f"<i{layout.bits // 8}")).tobytes()
+    packed = whole.astype(np.int32).reshape(-1) & 0xFFFFFF
+    parts = np.empty((len(packed), 3), np.uint8)
+    parts[:, 0] = packed & 0xFF
+    parts[:, 1] = (packed >> 8) & 0xFF
+    parts[:, 2] = packed >> 16
+    return parts.tobytes()
+
+
+def write_corrected_stem(stem_path: Path, anchors, corrected_path: Path) -> wav.WavLayout:
+    """Writes a stem resampled along its anchors, and returns the new file's layout.
+
+    Frame n of the new file is the sound at plate time n over the stem's nominal rate, so
+    the file starts at plate time 0, plays at the nominal rate, and ends at the plate time of
+    the stem's end. Its sample rate, channels and sample format are the stem's. A frame is
+    read between the stem's frames with a Catmull-Rom cubic through the four around it, which
+    passes through the stem's own samples. The file is written under another name and
+    renamed, so one that exists is whole. Raises OSError or wav.WavError.
+    """
+    layout = wav.read_layout(stem_path)
+    rate = layout.sample_rate
+    frame_count = convert.corrected_stem_frame_count(anchors, rate, layout.frame_count)
+    covering = convert.anchors_covering(anchors, 0.0, frame_count * 1.0e6 / rate)
+    anchor_frames = [frame for frame, _ in covering]
+    anchor_times = [time for _, time in covering]
+
+    corrected_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = corrected_path.with_name(corrected_path.name + ".part")
+    try:
+        with open(stem_path, "rb") as source, open(part_path, "wb") as target:
+            target.write(wav.header(layout, frame_count))
+            for first in range(0, frame_count, _RESAMPLE_BLOCK_FRAMES):
+                last = min(first + _RESAMPLE_BLOCK_FRAMES, frame_count)
+                times = np.arange(first, last, dtype=np.float64) * (1.0e6 / rate)
+                positions = np.interp(times, anchor_times, anchor_frames)
+                whole = np.floor(positions).astype(np.int64)
+                t = (positions - whole)[:, None]
+                # The cubic reads one frame before a position's own and two after
+                base = int(whole[0]) - 1
+                frames = _read_stem_frames(source, layout, base, int(whole[-1]) + 3)
+                index = whole - base
+                before, here, after, beyond = frames[index - 1], frames[index], frames[index + 1], frames[index + 2]
+                values = here + 0.5 * t * (
+                    after - before
+                    + t * (2.0 * before - 5.0 * here + 4.0 * after - beyond + t * (3.0 * (here - after) + beyond - before))
+                )
+                target.write(_encode_stem_frames(values, layout))
+            if (frame_count * layout.frame_bytes) % 2:
+                target.write(b"\0")
+        os.replace(part_path, corrected_path)
+    except BaseException:
+        part_path.unlink(missing_ok=True)
+        raise
+    return wav.read_layout(corrected_path)
+
+
+def _current_corrected_stem(shot: Shot, stem, corrected_path: Path) -> wav.WavLayout | None:
+    """The layout of a corrected stem that can be used as it is: newer than the stem and
+    than shot.json, in the stem's sample format and of the length the anchors give."""
+    if not corrected_path.is_file():
+        return None
+    written = corrected_path.stat().st_mtime_ns
+    for source in (stem.path, shot.folder / MANIFEST_NAME):
+        if source.is_file() and source.stat().st_mtime_ns >= written:
+            return None
+    try:
+        layout = wav.read_layout(stem.path)
+        found = wav.read_layout(corrected_path)
+    except (OSError, wav.WavError):
+        return None
+    same_format = (found.sample_rate, found.channel_count, found.bits, found.is_float) == (
+        layout.sample_rate,
+        layout.channel_count,
+        layout.bits,
+        layout.is_float,
     )
+    expected = convert.corrected_stem_frame_count(stem.anchors, layout.sample_rate, layout.frame_count)
+    return found if same_format and found.frame_count == expected else None
+
+
+def _stem_strip_file(shot: Shot, stem, report: ImportReport) -> Path:
+    """The file a stem's strip plays: the stem, or its copy resampled along the anchors when
+    the stem drifts from the plate by more than STEM_DRIFT_TOLERANCE_MS. Says in the report
+    how far the stem drifts and what was done about it."""
+    if len(stem.anchors) < 2:
+        report.info(
+            f"The audio stem '{stem.label}' has too few anchors to measure its drift against the plate. "
+            "Its strip plays the stem as recorded."
+        )
+        return stem.path
+
+    def offset(value_ms):
+        return f"{abs(value_ms):.1f} ms {'after' if value_ms >= 0.0 else 'before'}"
+
+    at_end = convert.stem_offset_ms(stem.anchors, stem.sample_rate, shot.frames[-1].time_us)
+    worst = convert.stem_worst_offset_ms(stem.anchors, stem.sample_rate, stem.frame_count)
+    measured = (
+        f"The audio stem '{stem.label}' ran at {stem_measured_rate(stem):.2f} Hz against a nominal "
+        f"{stem.sample_rate} Hz. Played at the nominal rate, its sound is {offset(at_end)} the picture at the end "
+        f"of the shot, and {offset(worst)} it where the two are furthest apart."
+    )
+    if abs(worst) <= STEM_DRIFT_TOLERANCE_MS:
+        report.info(
+            f"{measured} That is within the {STEM_DRIFT_TOLERANCE_MS:g} ms the import leaves alone, "
+            "so its strip plays the stem as recorded."
+        )
+        return stem.path
+
+    corrected_path = corrected_stem_path(shot, stem)
+    shown = "/".join(CORRECTED_STEMS_FOLDER + (corrected_path.name,))
+    try:
+        layout = _current_corrected_stem(shot, stem, corrected_path)
+        how = "found" if layout is not None else "wrote"
+        if layout is None:
+            layout = write_corrected_stem(stem.path, stem.anchors, corrected_path)
+        end_time_us = convert.stem_end_time_us(stem.anchors, wav.read_layout(stem.path).frame_count)
+    except (OSError, wav.WavError) as error:
+        report.warn(
+            f"The audio stem '{stem.label}' is not corrected, since '{shown}' could not be made: {str(error).rstrip('.')}. "
+            f"{measured} Its strip plays the stem as recorded."
+        )
+        return stem.path
+
+    residual_ms = (layout.frame_count / layout.sample_rate - end_time_us / 1.0e6) * 1000.0
+    report.info(
+        f"{measured} Its strip plays '{shown}', which the import {how} in the shot folder: the stem resampled "
+        f"along its anchors, whose end is {abs(residual_ms):.3f} ms {'after' if residual_ms >= 0.0 else 'before'} "
+        "the plate time the anchors give the stem's end."
+    )
+    return corrected_path
+
+
+def _new_sound_strip(editor, name: str, path: Path, channel: int, start_frame: int):
+    """A sound strip of a file, or None for a file Blender cannot read as sound."""
+    strip = editor.strips.new_sound(name=name, filepath=str(path), channel=channel, frame_start=start_frame)
+    # A file Blender cannot decode still gives a strip, one frame long, around a sound with no rate
+    if strip.sound is not None and strip.sound.samplerate > 0:
+        return strip
+    sound = strip.sound
+    editor.strips.remove(strip)
+    if sound is not None and sound.users == 0:
+        bpy.data.sounds.remove(sound)
+    return None
 
 
 def add_sound_strips(scene, shot: Shot, plate_rate: float, report: ImportReport, label: str = ""):
     """One sound strip per audio stem in the scene's sequencer, each on a channel of its own.
 
-    A stem's frame 0 is plate time 0, so every strip starts on the scene frame that shows the
-    plate frame presented at that time. A strip plays at its file's own rate: the drift the
-    anchors measure is reported and not corrected.
+    A stem's frame 0 is plate time 0, and so is a corrected stem's, so every strip starts on
+    the scene frame that shows the plate frame presented at that time. A strip plays at its
+    file's own rate. A stem that drifts from the plate plays from its copy resampled along
+    the anchors, which the import writes into the shot folder, or from the stem itself when
+    that copy cannot be written.
     """
     if shot.audio is None:
         return
@@ -864,19 +1140,20 @@ def add_sound_strips(scene, shot: Shot, plate_rate: float, report: ImportReport,
             )
             continue
 
+        strip_file = _stem_strip_file(shot, stem, report)
         if editor is None:
             editor = scene.sequence_editor_create()
         # Above whatever the sequencer already holds
         channel = max((strip.channel for strip in editor.strips), default=0) + 1
-        strip = editor.strips.new_sound(
-            name=stem.label, filepath=str(stem.path), channel=channel, frame_start=start_frame
-        )
-        # A file Blender cannot decode still gives a strip, one frame long, around a sound with no rate
-        if strip.sound is None or strip.sound.samplerate <= 0:
-            sound = strip.sound
-            editor.strips.remove(strip)
-            if sound is not None and sound.users == 0:
-                bpy.data.sounds.remove(sound)
+        strip = _new_sound_strip(editor, stem.label, strip_file, channel, start_frame)
+        if strip is None and strip_file != stem.path:
+            report.warn(
+                f"The corrected copy of the audio stem '{stem.label}' could not be read as sound. "
+                "Its strip plays the stem as recorded."
+            )
+            strip_file = stem.path
+            strip = _new_sound_strip(editor, stem.label, strip_file, channel, start_frame)
+        if strip is None:
             report.warn(
                 f"The audio stem '{stem.label}' is skipped: its file '{stem.path.name}' could not be read as sound."
             )
@@ -885,7 +1162,8 @@ def add_sound_strips(scene, shot: Shot, plate_rate: float, report: ImportReport,
         if strip.sound.users == 1:
             _relabel(strip.sound, label)
         report.sound_strips.append(strip)
-        _report_stem_drift(shot, stem, report)
+        if strip_file != stem.path:
+            report.corrected_stems.append(strip_file)
 
 
 def _no_picture_material(label: str):
@@ -1009,11 +1287,17 @@ def _picture_vectors(tree, texture: ShotTexture, location):
     return half(0.0, 0), half(0.5, -300)
 
 
-def _picture_material(texture: ShotTexture, movie: _Movie, label: str):
-    """A quad's material: an emission of the texture's movie, played one movie frame per plate
-    frame from the scene frame that shows the plate's first frame. Of a colour and alpha
-    movie it shows the colour, uncut."""
-    material = bpy.data.materials.new(_name(texture.name, label))
+def _picture_material(texture: ShotTexture, movie: _Movie, label: str, casts_shadow: bool = False):
+    """A quad's, a box's or a model's material: an emission of the texture's movie, played one
+    movie frame per plate frame from the scene frame that shows the plate's first frame. Of a
+    colour and alpha movie it shows the colour, uncut.
+
+    A shape that casts a shadow is seen by every ray, so its emission's strength is the Light
+    Path node's Is Camera Ray, as a surface's is: it shows its picture, shadows the scene as a
+    black body, and gives it no light. That material is named '<texture> Shadow Caster'.
+    """
+    name = f"{texture.name} Shadow Caster" if casts_shadow else texture.name
+    material = bpy.data.materials.new(_name(name, label))
     material.use_backface_culling = False
     tree = material.node_tree
     tree.nodes.clear()
@@ -1023,6 +1307,12 @@ def _picture_material(texture: ShotTexture, movie: _Movie, label: str):
     emission = tree.nodes.new("ShaderNodeEmission")
     emission.location = (-200, 0)
     emission.inputs["Strength"].default_value = 1.0
+    if casts_shadow:
+        # No ray but the camera's gets light from it, so sampling it as a light is wasted
+        material.cycles.emission_sampling = "NONE"
+        light_path = tree.nodes.new("ShaderNodeLightPath")
+        light_path.location = (-500, 300)
+        tree.links.new(light_path.outputs["Is Camera Ray"], emission.inputs["Strength"])
     output = tree.nodes.new("ShaderNodeOutputMaterial")
     output.location = (100, 0)
     tree.links.new(picture.outputs["Color"], emission.inputs["Color"])
@@ -1098,54 +1388,224 @@ def _surface_material(surface: ShotSurface, texture: ShotTexture, movie: _Movie,
     return material
 
 
-def _quad_mesh(shape: ShotShape, name: str):
-    """A quad's plane in the shape's own space, with the UVs that put the picture on it."""
-    corners = convert.quad_corners(shape.width, shape.height)
+def _faces_mesh(name: str, faces: list):
+    """A mesh of quads built in a shape's own space. Each face is four (position, uv) corners."""
     mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata([position for position, _ in corners], [], [(0, 1, 2, 3)])
+    positions = [position for face in faces for position, _ in face]
+    mesh.from_pydata(positions, [], [tuple(range(4 * index, 4 * index + 4)) for index in range(len(faces))])
+    uvs = [uv for face in faces for _, uv in face]
     uv_layer = mesh.uv_layers.new(name="UVMap")
     for loop in mesh.loops:
-        uv_layer.data[loop.index].uv = corners[loop.vertex_index][1]
+        uv_layer.data[loop.index].uv = uvs[loop.vertex_index]
     mesh.update()
     return mesh
 
 
-def add_shapes(
-    collection, shot: Shot, plate_frame_count: int, report: ImportReport, label: str = "", movies: dict | None = None
+def _shape_picture(
+    shape, textures: dict, movies: dict, materials: dict, plate_frame_count: int, report, label: str, without: str
 ):
-    """A plane per quad shape, showing its texture movie as an emission.
+    """The picture material of a shape that shows one of the shot's textures, or None for a
+    shape with no picture or whose movie cannot be loaded. The second gets a warning, which
+    says what the shape is without its picture.
 
-    A plane is a picture card and nothing more: it is not a shadow catcher, it is seen only by
-    the camera, so it neither shadows nor lights the catchers whose pass darkens the plate,
-    and it renders both faces. Each texture gets one material, which every quad naming it shares.
-
-    movies holds the scene's texture movies by texture name, so the surfaces play the same images.
+    materials holds the scene's picture materials by (texture name, casts shadow), so the
+    shapes that show one texture the same way share one material.
     """
-    textures = {texture.name: texture for texture in shot.textures}
-    movies = {} if movies is None else movies
-    materials = {}
-    for shape in shot.shapes:
-        name = _name(shape.name, label)
-        obj = bpy.data.objects.new(name, _quad_mesh(shape, name))
-        collection.objects.link(obj)
-        obj.matrix_world = Matrix(convert.shape_matrix_to_blender(shape.local_to_world))
+    if shape.texture is None:
+        return None
+    texture = textures[shape.texture]
+    movie, reason = _movie_for(movies, texture, plate_frame_count, report, label)
+    if movie is None:
+        report.warn(f"The shape '{shape.name}' {without}: {reason}.")
+        return None
+    key = (shape.texture, shape.casts_shadow)
+    if key not in materials:
+        materials[key] = _picture_material(texture, movie, label, shape.casts_shadow)
+    return materials[key]
+
+
+def _picture_card(collection, shot: Shot, shape, faces, plate_frame_count, report, label, movies, materials):
+    """A quad's plane or a box's mesh, built in the shape's own space and showing its picture."""
+    name = _name(shape.name, label)
+    obj = bpy.data.objects.new(name, _faces_mesh(name, faces))
+    collection.objects.link(obj)
+    obj.matrix_world = Matrix(convert.shape_matrix_to_blender(shape.local_to_world))
+    if not shape.casts_shadow:
         for visibility in SHAPE_HIDDEN_FROM_RAYS:
             setattr(obj, visibility, False)
 
-        material = None
-        if shape.texture is None:
-            report.info(f"The shape '{shape.name}' has no picture, so it is dark.")
-        else:
-            texture = textures[shape.texture]
-            movie, reason = _movie_for(movies, texture, plate_frame_count, report, label)
-            if movie is None:
-                report.warn(f"The shape '{shape.name}' is dark: {reason}.")
-            else:
-                if shape.texture not in materials:
-                    materials[shape.texture] = _picture_material(texture, movie, label)
-                material = materials[shape.texture]
-        obj.data.materials.append(material if material is not None else _no_picture_material(label))
-        report.shapes.append(obj)
+    textures = {texture.name: texture for texture in shot.textures}
+    material = _shape_picture(shape, textures, movies, materials, plate_frame_count, report, label, "is dark")
+    if material is None and shape.texture is None:
+        report.info(f"The shape '{shape.name}' has no picture, so it is dark.")
+    obj.data.materials.append(material if material is not None else _no_picture_material(label))
+    return obj
+
+
+def add_shapes(
+    collection,
+    shot: Shot,
+    plate_frame_count: int,
+    report: ImportReport,
+    label: str = "",
+    movies: dict | None = None,
+    materials: dict | None = None,
+):
+    """A plane per quad shape, showing its texture movie as an emission.
+
+    A plane is a picture card and nothing more: it is not a shadow catcher and it renders both
+    faces. One that casts no shadow is seen only by the camera, so it neither shadows nor
+    lights the catchers whose pass darkens the plate. One that casts a shadow is seen by every
+    ray, as a black body to all but the camera's, so it shadows the scene and gives it no
+    light, as a surface does. Each texture gets one material for the shapes that cast a shadow
+    and one for those that do not.
+
+    movies holds the scene's texture movies by texture name, and materials its picture
+    materials, so the boxes, the models and the surfaces play the same images.
+    """
+    movies = {} if movies is None else movies
+    materials = {} if materials is None else materials
+    for shape in shot.shapes:
+        faces = [convert.quad_corners(shape.width, shape.height)]
+        report.shapes.append(
+            _picture_card(collection, shot, shape, faces, plate_frame_count, report, label, movies, materials)
+        )
+
+
+def add_boxes(
+    collection,
+    shot: Shot,
+    plate_frame_count: int,
+    report: ImportReport,
+    label: str = "",
+    movies: dict | None = None,
+    materials: dict | None = None,
+):
+    """A mesh per box shape, each of its six faces showing the whole picture as the editor
+    lays it on (convert.box_faces). Its material and its shadow are a quad's."""
+    movies = {} if movies is None else movies
+    materials = {} if materials is None else materials
+    for box in shot.boxes:
+        faces = convert.box_faces(box.size_x, box.size_y, box.size_z)
+        report.boxes.append(
+            _picture_card(collection, shot, box, faces, plate_frame_count, report, label, movies, materials)
+        )
+
+
+def _file_name(datablock, label: str) -> str:
+    """The name a file gave a datablock, without Blender's numbering and the shot's label."""
+    name = _DUPLICATE_SUFFIX.sub("", datablock.name)
+    if label and name.endswith(f" ({label})"):
+        name = name[: -len(f" ({label})")]
+    return _DUPLICATE_SUFFIX.sub("", name)
+
+
+def _remove_import(imported: list, root):
+    """Removes what a glTF import brought in, the datablocks with the objects."""
+    brought = {obj.data for obj in imported if obj.data is not None}
+    brought |= {slot.material for obj in imported for slot in obj.material_slots if slot.material is not None}
+    bpy.data.batch_remove(imported + [root])
+    bpy.data.batch_remove([datablock for datablock in brought if datablock.users == 0])
+
+
+def add_models(
+    context,
+    collection,
+    shot: Shot,
+    plate_frame_count: int,
+    report: ImportReport,
+    label: str = "",
+    movies: dict | None = None,
+    materials: dict | None = None,
+):
+    """The meshes of each model shape, imported and placed as the shot's other meshes are,
+    under an empty named '<name> Root'.
+
+    A model keeps the materials of its file, which the scene lights, unless a picture is
+    bound to it. Then the picture's material replaces every material of every mesh, read
+    through each mesh's own UVs, as the editor draws it. A model is not a shadow catcher.
+    One that casts no shadow is seen by the camera alone. Its objects, meshes and materials
+    are named '<shape name> <the file's name>'.
+    """
+    textures = {texture.name: texture for texture in shot.textures}
+    movies = {} if movies is None else movies
+    materials = {} if materials is None else materials
+    for model in shot.models:
+        if not model.mesh_path.is_file():
+            report.warn(
+                f"The shape '{model.name}' is skipped: its mesh '{model.mesh_path.name}' is missing from the shot."
+            )
+            continue
+        root, imported = _import_gltf(collection, model.mesh_path, model.name, model.local_to_world, label)
+        if root is None:
+            report.warn(f"The shape '{model.name}' is skipped: its mesh '{model.mesh_path.name}' {imported}.")
+            continue
+        meshes = [obj for obj in imported if obj.type == "MESH"]
+        if not meshes:
+            _remove_import(imported, root)
+            report.warn(f"The shape '{model.name}' is skipped: its mesh '{model.mesh_path.name}' holds no mesh.")
+            continue
+
+        material = _shape_picture(
+            model, textures, movies, materials, plate_frame_count, report, label, "keeps its own materials"
+        )
+        replaced = set()
+        for obj in meshes:
+            if material is not None:
+                replaced |= {slot.material for slot in obj.material_slots if slot.material is not None}
+                obj.data.materials.clear()
+                obj.data.materials.append(material)
+            if not model.casts_shadow:
+                for visibility in SHAPE_HIDDEN_FROM_RAYS:
+                    setattr(obj, visibility, False)
+        # A material the picture took the place of has no user left
+        bpy.data.batch_remove([datablock for datablock in replaced if datablock.users == 0])
+
+        # The file's own names go after the shape's, so two shapes of one model keep names of
+        # their own
+        own = {obj.data for obj in meshes}
+        if material is None:
+            own |= {slot.material for obj in meshes for slot in obj.material_slots if slot.material is not None}
+        for datablock in imported + list(own):
+            datablock.name = _name(f"{model.name} {_file_name(datablock, label)}", label)
+        report.models.append(root)
+
+    if shot.models:
+        # The meshes' world matrices follow their new parents
+        context.view_layer.update()
+
+
+def _stencil_faces(stencil: ShotStencil):
+    if stencil.kind == STENCIL_KIND_QUAD:
+        return [convert.quad_corners(*stencil.size)]
+    return convert.box_faces(*stencil.size)
+
+
+def add_stencils(collection, shot: Shot, report: ImportReport, label: str = ""):
+    """A mesh per quad or box stencil, a shadow catcher with the catcher material, as the
+    shot's occlusion meshes are: it takes the character's shadow and hides what stands behind
+    it. It does so from every side. A stencil's cull mode and a quad's single side are named
+    in the report and not applied.
+    """
+    for stencil in shot.stencils:
+        name = _name(stencil.name, label)
+        obj = bpy.data.objects.new(name, _faces_mesh(name, _stencil_faces(stencil)))
+        collection.objects.link(obj)
+        obj.matrix_world = Matrix(convert.shape_matrix_to_blender(stencil.local_to_world))
+        obj.is_shadow_catcher = True
+        obj.data.materials.append(_catcher_material())
+        report.stencils.append(obj)
+
+        unapplied = []
+        if stencil.cull_mode != "none":
+            unapplied.append(f"the cull mode '{stencil.cull_mode}'")
+        if stencil.kind == STENCIL_KIND_QUAD and not stencil.double_sided:
+            unapplied.append("a single side")
+        if unapplied:
+            report.info(
+                f"The stencil '{stencil.name}' has {' and '.join(unapplied)}, which the import does not apply: "
+                "it hides and catches shadows from every side."
+            )
 
 
 def add_surfaces(
@@ -1182,10 +1642,7 @@ def add_surfaces(
         meshes = [obj for obj in imported if obj.type == "MESH"]
         if not meshes:
             # What the file brought in goes with its objects, so nothing is left without a user
-            brought = {obj.data for obj in imported if obj.data is not None}
-            brought |= {slot.material for obj in imported for slot in obj.material_slots if slot.material is not None}
-            bpy.data.batch_remove(imported + [root])
-            bpy.data.batch_remove([datablock for datablock in brought if datablock.users == 0])
+            _remove_import(imported, root)
             report.warn(f"The shape '{surface.name}' is skipped: its mesh '{surface.mesh_path.name}' holds no mesh.")
             continue
 
@@ -1278,6 +1735,111 @@ def add_lights(collection, shot: Shot, plate_rate: float, report: ImportReport, 
         report.lights.append(obj)
 
 
+def _pixel_grid_material(grid: ShotPixelGrid, image, rows_by_frame: list, name: str, label: str):
+    """A pixel grid's material: an emission of the grid's image, read at the pixel's column by
+    the face's UVs and at the current plate frame's row by a Mapping node.
+
+    Each face's UVs all sit at (the centre of its pixel's column, 0), and the Mapping node's
+    Location adds the v of the centre of the row the image holds for the plate frame in view.
+    That v is keyed on every scene frame and held, so a frame on which the plate repeats
+    reads its row again. rows_by_frame is the plate frame in view on each scene frame from 1.
+
+    The strength is convert.pixel_grid_emission_strength from the panel's front and nothing
+    from its back, and every ray sees the panel, so it shows to the camera and lights the scene.
+    """
+    material = bpy.data.materials.new(name)
+    material.use_backface_culling = False
+    material.cycles.emission_sampling = "FRONT"
+    tree = material.node_tree
+    nodes = tree.nodes
+    nodes.clear()
+
+    coordinates = nodes.new("ShaderNodeTexCoord")
+    coordinates.location = (-900, 0)
+    mapping = nodes.new("ShaderNodeMapping")
+    mapping.location = (-700, 0)
+    mapping.vector_type = "POINT"
+    picture = nodes.new("ShaderNodeTexImage")
+    picture.location = (-500, 0)
+    picture.image = image
+    # One texel per pixel and per frame: nothing of a neighbour, in the grid or in time
+    picture.interpolation = "Closest"
+    picture.extension = "EXTEND"
+    geometry = nodes.new("ShaderNodeNewGeometry")
+    geometry.location = (-500, -350)
+    strength = convert.pixel_grid_emission_strength(grid.max_wattage, grid.lumens_per_watt, grid.pixel_size_mm)
+    front = nodes.new("ShaderNodeMath")
+    front.location = (-300, -350)
+    front.operation = "MULTIPLY_ADD"
+    # strength from the front, where Backfacing is 0, and nothing from the back
+    front.inputs[1].default_value = -strength
+    front.inputs[2].default_value = strength
+    emission = nodes.new("ShaderNodeEmission")
+    emission.location = (-100, 0)
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.location = (100, 0)
+    tree.links.new(coordinates.outputs["UV"], mapping.inputs["Vector"])
+    tree.links.new(mapping.outputs["Vector"], picture.inputs["Vector"])
+    tree.links.new(picture.outputs["Color"], emission.inputs["Color"])
+    tree.links.new(geometry.outputs["Backfacing"], front.inputs[0])
+    tree.links.new(front.outputs["Value"], emission.inputs["Strength"])
+    tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+
+    values = [convert.pixel_grid_row_v(plate_frame, grid.image_rows) for plate_frame in rows_by_frame]
+    location = mapping.inputs["Location"]
+    location.default_value = (0.0, values[0], 0.0)
+    action = bpy.data.actions.new(_name(f"{grid.name} Pixels", label))
+    tree.animation_data_create().action = action
+    key_frames = [float(number) for number in range(1, len(values) + 1)]
+    _set_fcurve(action, tree, location.path_from_id("default_value"), 1, key_frames, values, interpolation="CONSTANT")
+    return material
+
+
+def add_pixel_grids(collection, shot: Shot, plate_rate: float, report: ImportReport, label: str = ""):
+    """A panel per pixel grid of the shot, where the grid stood when the shot began: one mesh
+    with a face per pixel, in the grid's own space, lit from the grid's image.
+
+    Each scene frame reads the image row of the plate frame the camera is keyed on for it, so
+    the panel changes on the frame the plate shows the change, as a spot light's keys do.
+    """
+    if not shot.pixel_grids:
+        return
+    rows_by_frame = plate_frames_by_frame(shot, plate_rate)
+    for grid in shot.pixel_grids:
+        name = _name(grid.name, label)
+        try:
+            image = bpy.data.images.load(str(grid.pixels_path), check_existing=False)
+        except RuntimeError as error:
+            report.warn(
+                f"The pixel grid '{grid.name}' is skipped: its image '{grid.pixels_path.name}' could not be loaded: {error}"
+            )
+            continue
+        _relabel(image, label)
+        image.colorspace_settings.name = PIXEL_GRID_COLORSPACE
+        image.alpha_mode = "NONE"
+
+        faces = convert.pixel_grid_faces(grid.columns, grid.rows, grid.pixel_size_mm, grid.pixel_separation_mm)
+        obj = bpy.data.objects.new(
+            name, _faces_mesh(name, [[(corner, (u, 0.0)) for corner in corners] for corners, u in faces])
+        )
+        collection.objects.link(obj)
+        obj.matrix_world = Matrix(convert.shape_matrix_to_blender(grid.local_to_world))
+        obj.data.materials.append(_pixel_grid_material(grid, image, rows_by_frame, name, label))
+        report.pixel_grids.append(obj)
+
+        past = sum(1 for plate_frame in set(rows_by_frame) if plate_frame >= grid.image_rows)
+        if past:
+            report.warn(
+                f"The pixel grid '{grid.name}' has no image row for {past} plate frame(s) past its "
+                f"{grid.image_rows}, which show the last row."
+            )
+        strength = convert.pixel_grid_emission_strength(grid.max_wattage, grid.lumens_per_watt, grid.pixel_size_mm)
+        report.info(
+            f"The pixel grid '{grid.name}' is a panel of {grid.columns} by {grid.rows} pixels, each an emission of "
+            f"strength {strength:.3g} at full white."
+        )
+
+
 def _build_world(scene, shot: Shot, label: str):
     if shot.environment is None:
         return None
@@ -1344,8 +1906,12 @@ def build_scene(
     scene=None,
     label: str = "",
     avatar_shading: str = AVATAR_SHADING_TOON,
+    with_matte: bool = True,
 ) -> ImportReport:
     """Builds the shot into a scene, the context's own when scene is None.
+
+    with_matte applies the shot's occlusion matte in the composite, when the shot has one and
+    with_compositor is on. It adds a view layer, so a render can take up to twice as long.
 
     avatar_shading is AVATAR_SHADING_TOON, which gives an avatar toon materials the scene
     lights, or AVATAR_SHADING_IMPORTED, which keeps the materials the VRM add-on makes.
@@ -1355,19 +1921,21 @@ def build_scene(
     scene and view layer, so the build runs with the target scene in the context.
     """
     if scene is None or scene == context.scene:
-        return _build(context, context.scene, shot, with_compositor, label, avatar_shading)
+        return _build(context, context.scene, shot, with_compositor, label, avatar_shading, with_matte)
     window = context.window
     shown = window.scene if window is not None else None
     try:
         with context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
-            return _build(bpy.context, scene, shot, with_compositor, label, avatar_shading)
+            return _build(bpy.context, scene, shot, with_compositor, label, avatar_shading, with_matte)
     finally:
         # The VRM add-on's import turns the window to the scene it imports into
         if window is not None and window.scene != shown:
             window.scene = shown
 
 
-def _build(context, scene, shot: Shot, with_compositor: bool, label: str, avatar_shading: str) -> ImportReport:
+def _build(
+    context, scene, shot: Shot, with_compositor: bool, label: str, avatar_shading: str, with_matte: bool
+) -> ImportReport:
     report = ImportReport()
     report.scene = scene
     report.warnings.extend(shot.warnings)
@@ -1390,23 +1958,39 @@ def _build(context, scene, shot: Shot, with_compositor: bool, label: str, avatar
     add_sound_strips(scene, shot, plate_rate, report, label)
     plate_frame_count = clip.frame_duration if clip is not None else 0
     movies = {}
-    add_shapes(collection, shot, plate_frame_count, report, label, movies)
+    materials = {}
+    add_shapes(collection, shot, plate_frame_count, report, label, movies, materials)
+    add_boxes(collection, shot, plate_frame_count, report, label, movies, materials)
+    add_models(context, collection, shot, plate_frame_count, report, label, movies, materials)
     add_surfaces(context, collection, shot, plate_frame_count, report, label, movies)
+    add_stencils(collection, shot, report, label)
     add_lights(collection, shot, plate_rate, report, label)
+    add_pixel_grids(collection, shot, plate_rate, report, label)
     if _build_world(scene, shot, label) is None:
         report.warn("The shot carries no lighting, so the world is unchanged. Light the scene by hand.")
     _build_key_light(collection, shot, label)
     if with_compositor and clip is not None:
-        compositor.build_plate_composite(scene, clip, _name(compositor.NODE_GROUP_NAME, label))
+        matte = None
+        if shot.matte is not None and not with_matte:
+            report.info("The shot has an occlusion matte, which this import leaves out.")
+        elif shot.matte is not None and report.mesh_collection is None:
+            report.warn("The occlusion matte is not applied: the shot has no occlusion mesh for it to correct.")
+        elif shot.matte is not None:
+            matte = _add_matte(scene, shot, plate_rate, report, label)
+        compositor.build_plate_composite(scene, clip, _name(compositor.NODE_GROUP_NAME, label), matte)
 
-    if not shot.meshes:
-        report.warn("The shot carries no meshes, so nothing catches shadows or hides the character.")
+    if not shot.meshes and not shot.stencils:
+        report.warn("The shot carries no meshes or stencils, so nothing catches shadows or hides the character.")
 
     return report
 
 
 def build_recording(
-    context, shots: list, with_compositor: bool = True, avatar_shading: str = AVATAR_SHADING_TOON
+    context,
+    shots: list,
+    with_compositor: bool = True,
+    avatar_shading: str = AVATAR_SHADING_TOON,
+    with_matte: bool = True,
 ) -> list:
     """One new scene per shot, named after its folder, each built as a single shot import
     builds its scene. Returns the report of each, in the order of shots.
@@ -1418,7 +2002,15 @@ def build_recording(
         label = shot.folder.name
         scene = bpy.data.scenes.new(label)
         reports.append(
-            build_scene(context, shot, with_compositor, scene=scene, label=label, avatar_shading=avatar_shading)
+            build_scene(
+                context,
+                shot,
+                with_compositor,
+                scene=scene,
+                label=label,
+                avatar_shading=avatar_shading,
+                with_matte=with_matte,
+            )
         )
     if reports and context.window is not None:
         context.window.scene = reports[0].scene

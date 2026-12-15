@@ -5,6 +5,10 @@ The audio stems are real WAV files. With shapes, the texture movies are not writ
 Blender checks render the one they need and leave the other missing. With surfaces, the shot
 holds a bent mesh and names a colour and alpha movie, which the Blender checks render too.
 With lights, the shot names a lights.json. With a lens, the shot carries the lens member.
+With content, the shot carries box and model shapes, a stencils block, a cull mode on its
+mesh, and pixel grids in its lights.json with their images, so it goes with shapes and lights.
+With a matte, the shot carries the matte member and a label image per frame, with one removed
+and one added rectangle that move from frame to frame.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import math
 import shutil
 import struct
 import wave
+import zlib
 from pathlib import Path
 
 IMAGE_WIDTH = 1920
@@ -89,8 +94,9 @@ def _flatten(matrix):
     return [value for row in matrix for value in row]
 
 
-def _write_glb(path: Path, vertices=QUAD_VERTICES, indices=QUAD_INDICES, uvs=None, name="quad"):
-    """A GLB of one mesh. uvs, when given, are one glTF (u, v) per vertex, v = 0 at the top."""
+def _write_glb(path: Path, vertices=QUAD_VERTICES, indices=QUAD_INDICES, uvs=None, name="quad", material=None):
+    """A GLB of one mesh. uvs, when given, are one glTF (u, v) per vertex, v = 0 at the top.
+    material, when given, is the (name, base colour factor) of the mesh's one material."""
     positions = b"".join(struct.pack("<3f", *v) for v in vertices)
     index_bytes = struct.pack(f"<{len(indices)}H", *indices)
     index_bytes += b"\x00" * ((4 - len(index_bytes) % 4) % 4)
@@ -127,6 +133,10 @@ def _write_glb(path: Path, vertices=QUAD_VERTICES, indices=QUAD_INDICES, uvs=Non
         "bufferViews": views,
         "accessors": accessors,
     }
+    if material is not None:
+        material_name, color = material
+        document["materials"] = [{"name": material_name, "pbrMetallicRoughness": {"baseColorFactor": list(color)}}]
+        document["meshes"][0]["primitives"][0]["material"] = 0
     text = json.dumps(document).encode("utf-8")
     text += b" " * ((4 - len(text) % 4) % 4)
     total = 12 + 8 + len(text) + 8 + len(binary)
@@ -265,13 +275,14 @@ def _write_avatars(folder: Path) -> str:
     return "avatars.json"
 
 
-# (label, kind, sample rate, channel count, frame count). Each device runs a little off its
-# nominal rate, one slow and one fast.
+# (label, kind, sample rate, channel count, frame count). The first device runs 1 percent
+# slow, so its sound is 2 ms before the picture at its end and the import corrects it. The
+# second is 0.02 ms off at its end, which the import leaves alone.
 AUDIO_STEMS = [
     ("mic", "input", 48000, 2, 9600),
     ("desktop", "loopback", 44100, 1, 13230),
 ]
-AUDIO_ANCHOR_TIMES_US = [(0, 101000), (0, 149000)]
+AUDIO_ANCHOR_TIMES_US = [(0, 101000), (0, 150010)]
 
 
 def audio_stem_anchors(index):
@@ -543,6 +554,271 @@ def lights_table(frame_count):
     }
 
 
+def content_local_to_world(index):
+    """A turn about +Y and a tilt about +X, and a move, each piece of content on its own spot
+    and none square to the world, so a wrong composition or a swapped axis shows."""
+    yaw = math.radians(25.0 - 35.0 * index)
+    pitch = math.radians(12.0 + 5.0 * index)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    # yaw @ pitch
+    return [
+        [cy, sy * sp, sy * cp, -1.2 + 0.45 * index],
+        [0.0, cp, -sp, 0.6 + 0.1 * index],
+        [-sy, cy * sp, cy * cp, -1.6 + 0.05 * index],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+# (name, (size_x, size_y, size_z), texture, casts shadow). Appended to the shot's shapes.
+BOXES = [
+    ("SHP_Crate", (0.2, 0.3, 0.4), "SRC_Browser", True),
+    ("SHP_Carton", (0.15, 0.1, 0.25), "SRC_Browser", False),
+    ("SHP_Brick", (0.2, 0.1, 0.1), None, False),
+]
+
+MODEL_MESH_FILE = "meshes/statue.glb"
+MODEL_ABSENT_MESH_FILE = "meshes/idol.glb"
+# The model's one mesh, in its own space: a card standing on its origin, with glTF UVs
+MODEL_VERTICES = [(-0.1, 0.0, 0.02), (0.1, 0.0, 0.02), (0.1, 0.3, -0.02), (-0.1, 0.3, -0.02)]
+MODEL_UVS = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+MODEL_INDICES = [0, 1, 2, 0, 2, 3]
+MODEL_MATERIAL = ("Bronze", (0.8, 0.4, 0.1, 1.0))
+# (name, mesh file or None for an entry without one, texture, casts shadow). Appended to the
+# shot's shapes after the boxes. The first keeps its file's material, the second shows a
+# picture and casts a shadow, the third names a file the shot does not hold, and the last
+# has no mesh, so the loader skips it.
+MODELS = [
+    ("SHP_Statue", MODEL_MESH_FILE, None, False),
+    ("SHP_Billboard", MODEL_MESH_FILE, "SRC_Browser", True),
+    ("SHP_Idol", MODEL_ABSENT_MESH_FILE, None, False),
+    ("SHP_Relic", None, None, True),
+]
+
+
+def content_shapes_block():
+    """The box and model shapes a shot with content adds to its shapes block."""
+    shapes = []
+    for index, (name, (size_x, size_y, size_z), texture, casts_shadow) in enumerate(BOXES):
+        entry = {
+            "name": name,
+            "kind": "box",
+            "size_x": size_x,
+            "size_y": size_y,
+            "size_z": size_z,
+            "casts_shadow": casts_shadow,
+            "transform": _flatten(content_local_to_world(index)),
+        }
+        if texture is not None:
+            entry.update(material="shapePT", sampler="rgbaTexture", texture=texture)
+        shapes.append(entry)
+    for index, (name, mesh, texture, casts_shadow) in enumerate(MODELS):
+        entry = {
+            "name": name,
+            "kind": "model",
+            "transform": _flatten(content_local_to_world(len(BOXES) + index)),
+            "casts_shadow": casts_shadow,
+        }
+        if mesh is not None:
+            entry["mesh"] = mesh
+        if texture is not None:
+            entry.update(material="shapePT", sampler="rgbaTexture", texture=texture)
+        shapes.append(entry)
+    return shapes
+
+
+def write_model_mesh(path: Path):
+    _write_glb(path, MODEL_VERTICES, MODEL_INDICES, MODEL_UVS, name="statue", material=MODEL_MATERIAL)
+
+
+# The cull mode the shot's mesh carries with content
+MESH_CULL_MODE = "yAxis"
+# (name, kind, size, double sided or None to leave the key out, cull mode). The last is of a
+# kind the import does not build.
+STENCILS = [
+    ("STN_Window", "quad", (1.2, 0.8), False, "zAxis"),
+    ("STN_Door", "quad", (0.4, 0.9), True, "none"),
+    ("STN_Desk", "box", (0.5, 0.25, 0.3), None, "xAxis"),
+    ("STN_Shelf", "box", (0.3, 0.6, 0.2), None, "none"),
+    ("STN_Pipe", "cylinder", (0.1, 0.5), None, "none"),
+]
+
+
+def stencil_local_to_world(index):
+    transform = content_local_to_world(index)
+    transform[0][3], transform[1][3], transform[2][3] = 1.5 - 0.6 * index, 0.5 + 0.1 * index, -2.2
+    return transform
+
+
+def stencils_block():
+    stencils = []
+    for index, (name, kind, size, double_sided, cull_mode) in enumerate(STENCILS):
+        keys = ("size_x", "size_y", "size_z") if kind == "box" else ("width", "height")
+        entry = {"name": name, "kind": kind, **dict(zip(keys, size))}
+        if double_sided is not None:
+            entry["double_sided"] = double_sided
+        entry.update(transform=_flatten(stencil_local_to_world(index)), cull_mode=cull_mode)
+        stencils.append(entry)
+    return stencils
+
+
+# (name, columns, rows, pixel size in mm, pixel separation in mm, max wattage, lumens per watt,
+# what its image is). Appended to the shot's lights. The first has its image. The second's
+# image is one row short, so it is built with a warning. The third's image is missing and the
+# fourth's is a column short, and both are skipped.
+PIXEL_GRIDS = [
+    ("GRID_Panel", 4, 3, (30.0, 20.0, 10.0), (40.0, 35.0), 0.3, 83.0, "whole"),
+    ("GRID_Strip", 5, 1, (10.0, 10.0, 5.0), (15.0, 15.0), 0.5, 90.0, "short"),
+    ("GRID_Lost", 2, 2, (10.0, 10.0, 5.0), (15.0, 15.0), 0.3, 83.0, "missing"),
+    ("GRID_Wrong", 2, 2, (10.0, 10.0, 5.0), (15.0, 15.0), 0.3, 83.0, "narrow"),
+]
+
+
+def pixel_grid_bytes(column, row, frame_index):
+    """The DMX bytes of a synthetic grid's pixel on a plate frame. Each channel follows one
+    of the three, so a transposed, mirrored or late read gives another colour."""
+    return (40 + 50 * column, 40 + 60 * row, 30 + 40 * frame_index)
+
+
+def pixel_grid_local_to_world(index):
+    transform = content_local_to_world(index + 1)
+    transform[0][3], transform[1][3], transform[2][3] = -1.0 + 0.5 * index, 1.8, -2.0 - 0.2 * index
+    return transform
+
+
+def write_png(path: Path, width: int, height: int, color_at, grey: bool = False):
+    """An 8-bit RGB PNG, or a single channel one when grey. color_at(x, y) gives a pixel's
+    bytes, y down from the top row."""
+    rows = b"".join(
+        b"\x00" + b"".join(bytes(color_at(x, y)) for x in range(width)) for y in range(height)
+    )
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 0 if grey else 2, 0, 0, 0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+    )
+
+
+def pixel_grid_image_rows(image, frame_count):
+    return frame_count - 1 if image == "short" else frame_count
+
+
+def write_pixel_grids(folder: Path, frame_count):
+    """The grids' entries for lights.json, and their images in the folder's lights/."""
+    entries = []
+    for index, (name, columns, rows, size, separation, max_wattage, lumens_per_watt, image) in enumerate(PIXEL_GRIDS):
+        relative = f"lights/{name}.png"
+        entries.append(
+            {
+                "name": name,
+                "kind": "pixel_grid",
+                "transform": _flatten(pixel_grid_local_to_world(index)),
+                "columns": columns,
+                "rows": rows,
+                "pixel_size_mm": list(size),
+                "pixel_separation_mm": list(separation),
+                "max_wattage": max_wattage,
+                "lumens_per_watt": lumens_per_watt,
+                "pixels": relative,
+            }
+        )
+        if image == "missing":
+            continue
+        width = columns * rows - (1 if image == "narrow" else 0)
+        write_png(
+            folder / relative,
+            width,
+            pixel_grid_image_rows(image, frame_count),
+            lambda x, y: pixel_grid_bytes(x % columns, x // columns, y),
+        )
+    return entries
+
+
+# The matte's labels are a twentieth of the plate's size, so the import has to scale them
+MATTE_SCALE = 20
+MATTE_WIDTH = IMAGE_WIDTH // MATTE_SCALE
+MATTE_HEIGHT = IMAGE_HEIGHT // MATTE_SCALE
+MATTE_FOLDER = "matte"
+MATTE_PATTERN = "label_%06d.png"
+# Plate pixels. The added rectangle lies inside this of the mesh's outline on every frame.
+MATTE_BAND_PX = 400
+MATTE_REMOVED, MATTE_KEEP, MATTE_ADDED = 0, 128, 255
+# Half a rectangle's side, in label pixels
+MATTE_RECTANGLE_HALF = 3
+
+
+def matte_removed_point(frame_index):
+    """The middle of a frame's removed rectangle, in the mesh's own space: on the quad."""
+    return (-0.3 + 0.15 * frame_index, 0.0, 0.15)
+
+
+def matte_added_point(frame_index):
+    """The middle of a frame's added rectangle, in the mesh's own space: in the quad's plane,
+    0.35 m past its +X edge."""
+    return (0.85, 0.0, -0.3 + 0.15 * frame_index)
+
+
+def mesh_point_to_world(point):
+    matrix = mesh_local_to_world()
+    return tuple(sum(matrix[row][column] * point[column] for column in range(3)) + matrix[row][3] for row in range(3))
+
+
+def image_point(frame, world):
+    """Where a camera frame sees a Mikan world point, in plate pixels from the top left."""
+    matrix = frame["matrix"]
+    offset = [world[row] - matrix[row][3] for row in range(3)]
+    x, y, z = (sum(matrix[row][column] * offset[row] for row in range(3)) for column in range(3))
+    return (frame["cx"] + frame["fx"] * x / -z, frame["cy"] - frame["fy"] * y / -z)
+
+
+def _matte_rectangle(frame, mesh_point):
+    x, y = image_point(frame, mesh_point_to_world(mesh_point))
+    column, row = int(x / MATTE_SCALE), int(y / MATTE_SCALE)
+    return (
+        column - MATTE_RECTANGLE_HALF,
+        row - MATTE_RECTANGLE_HALF,
+        column + MATTE_RECTANGLE_HALF,
+        row + MATTE_RECTANGLE_HALF,
+    )
+
+
+def matte_rectangles(frame_index, frame_count=FRAME_COUNT):
+    """A plate frame's (removed, added) rectangles, each (first column, first row, end column,
+    end row) in label pixels, rows from the top and the ends not included."""
+    frame = camera_frames(frame_count)[frame_index]
+    return (
+        _matte_rectangle(frame, matte_removed_point(frame_index)),
+        _matte_rectangle(frame, matte_added_point(frame_index)),
+    )
+
+
+def write_matte(folder: Path, frame_count):
+    """The matte member, and its label images in the folder's matte/."""
+    for index in range(frame_count):
+        removed, added = matte_rectangles(index, frame_count)
+
+        def label_at(x, y):
+            if removed[0] <= x < removed[2] and removed[1] <= y < removed[3]:
+                return (MATTE_REMOVED,)
+            if added[0] <= x < added[2] and added[1] <= y < added[3]:
+                return (MATTE_ADDED,)
+            return (MATTE_KEEP,)
+
+        write_png(folder / MATTE_FOLDER / (MATTE_PATTERN % index), MATTE_WIDTH, MATTE_HEIGHT, label_at, grey=True)
+    return {
+        "folder": MATTE_FOLDER,
+        "pattern": MATTE_PATTERN,
+        "width": MATTE_WIDTH,
+        "height": MATTE_HEIGHT,
+        "frame_count": frame_count,
+        "band_px": MATTE_BAND_PX,
+    }
+
+
 # The lens member of a shot with depth of field. The single shot has no lens member, so it
 # reads as the default, and the recording's first shot carries this one.
 LENS = {"focus_distance": 2.2, "aperture_diameter_mm": 12.5}
@@ -558,6 +834,8 @@ def write_synthetic_shot(
     with_lights=False,
     with_surfaces=False,
     with_lens=False,
+    with_content=False,
+    with_matte=False,
 ) -> Path:
     folder = Path(folder)
     (folder / "meshes").mkdir(parents=True, exist_ok=True)
@@ -655,9 +933,22 @@ def write_synthetic_shot(
         manifest.setdefault("shapes", []).extend(shapes)
         write_surface_mesh(folder / SURFACE_MESH_FILE)
 
+    if with_content:
+        # After the quads and the surfaces
+        manifest.setdefault("shapes", []).extend(content_shapes_block())
+        write_model_mesh(folder / MODEL_MESH_FILE)
+        manifest["stencils"] = stencils_block()
+        manifest["meshes"][0]["cull_mode"] = MESH_CULL_MODE
+
     if with_lights:
-        (folder / "lights.json").write_text(json.dumps(lights_table(frame_count)), encoding="utf-8")
+        table = lights_table(frame_count)
+        if with_content:
+            table["lights"].extend(write_pixel_grids(folder, frame_count))
+        (folder / "lights.json").write_text(json.dumps(table), encoding="utf-8")
         manifest["lights"] = "lights.json"
+
+    if with_matte:
+        manifest["matte"] = write_matte(folder, frame_count)
 
     (folder / "shot.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return folder
@@ -685,12 +976,15 @@ def _move_to_shared(recording: Path, source: Path, kind: str, extension: str) ->
     return f"../shared/{kind}/{name}"
 
 
-def write_synthetic_recording(folder, with_shapes=False, with_lights=False, with_surfaces=False) -> Path:
+def write_synthetic_recording(
+    folder, with_shapes=False, with_lights=False, with_surfaces=False, with_content=False
+) -> Path:
     """A recording of two version 2 shots that share one mesh in shared/meshes. The first
     has the avatar, whose model is in shared/avatars, the audio stems and the lens member,
     which the second leaves out. With shapes, each
     shot carries the shapes and textures blocks. With surfaces, each carries the surfaces,
-    whose mesh is shared too. With lights, each names a lights.json."""
+    whose mesh is shared too. With lights, each names a lights.json. With content, each
+    carries the boxes, the models, whose mesh is shared, the stencils and the pixel grids."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     listed = []
@@ -704,6 +998,7 @@ def write_synthetic_recording(folder, with_shapes=False, with_lights=False, with
             with_lights=with_lights,
             with_surfaces=with_surfaces,
             with_lens=full,
+            with_content=with_content,
         )
         manifest_path = shot_folder / "shot.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -714,6 +1009,11 @@ def write_synthetic_recording(folder, with_shapes=False, with_lights=False, with
             for shape in manifest["shapes"]:
                 if shape.get("mesh") == SURFACE_MESH_FILE:
                     shape["mesh"] = shared_mesh
+        if with_content:
+            shared_model = _move_to_shared(folder, shot_folder / MODEL_MESH_FILE, "meshes", ".glb")
+            for shape in manifest["shapes"]:
+                if shape.get("mesh") == MODEL_MESH_FILE:
+                    shape["mesh"] = shared_model
         shutil.rmtree(shot_folder / "meshes")
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
