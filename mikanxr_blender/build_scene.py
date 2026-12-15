@@ -27,11 +27,13 @@ from .shot import (
     avatar_records_by_frame,
     first_frame_showing,
     frame_numbers,
+    lens_by_frame,
     light_keys_by_frame,
     nominal_frame_rate,
     plate_frames_by_frame,
     records_by_frame,
     stem_measured_rate,
+    track_by_frame,
 )
 
 COLLECTION_NAME = "Mikan Shot"
@@ -116,6 +118,9 @@ class ImportReport:
         self.lights = []
         # The pixel grids' panels
         self.pixel_grids = []
+        # The objects keyed from a transform track: a shape's, a stencil's, a light's or a
+        # grid's own object, and the empty that places a model, a surface or an occlusion mesh
+        self.tracked = []
         self.warnings = []
         self.infos = []
 
@@ -171,6 +176,40 @@ def _set_fcurve(action, datablock, data_path, index, frames, values, group_name=
     mode = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items[interpolation].value
     points.foreach_set("interpolation", [mode] * len(frames))
     fcurve.update()
+
+
+def _key_track(obj, name: str, track, to_blender, shot: Shot, plate_rate: float, report: ImportReport, label: str):
+    """Keys an object's location, rotation and scale from a transform track, or leaves it
+    where it stands for an item with no track.
+
+    One key per scene frame, from the track's record of the plate frame that scene frame
+    shows, as the camera is keyed. A frame on which the plate repeats gets the same record
+    again, and a plate frame past the track's last record gets the last record. to_blender is
+    the conversion that places the item's transform, applied to every record. The action is
+    named '<name> Track'.
+    """
+    if track is None:
+        return
+    records = track_by_frame(shot, track, plate_rate)
+    key_frames = [float(number) for number in range(1, len(records) + 1)]
+    # A held plate frame gives the same record again, which is converted once
+    converted = {}
+    parts = []
+    for record in records:
+        if id(record) not in converted:
+            converted[id(record)] = convert.decompose(to_blender(record))
+        parts.append(converted[id(record)])
+    quaternions = convert.continuous_quaternions([rotation for _, rotation, _ in parts])
+
+    obj.rotation_mode = "QUATERNION"
+    action = bpy.data.actions.new(_name(f"{name} Track", label))
+    obj.animation_data_create().action = action
+    for axis in range(3):
+        _set_fcurve(action, obj, "location", axis, key_frames, [location[axis] for location, _, _ in parts])
+        _set_fcurve(action, obj, "scale", axis, key_frames, [scale[axis] for _, _, scale in parts])
+    for component in range(4):
+        _set_fcurve(action, obj, "rotation_quaternion", component, key_frames, [q[component] for q in quaternions])
+    report.tracked.append(obj)
 
 
 def _configure_scene(scene, shot: Shot, plate_rate: float):
@@ -245,31 +284,92 @@ def _build_camera(scene, collection, shot: Shot, plate_rate: float, report: Impo
     _set_fcurve(data_action, camera_data, "lens", 0, key_frames, lenses)
     _set_fcurve(data_action, camera_data, "shift_x", 0, key_frames, shifts_x)
     _set_fcurve(data_action, camera_data, "shift_y", 0, key_frames, shifts_y)
-    _set_depth_of_field(camera_data, data_action, shot, key_frames, lenses, report)
+    _set_depth_of_field(camera_data, data_action, shot, plate_rate, key_frames, lenses, report)
 
     report.camera = camera
     return camera
 
 
-def _set_depth_of_field(camera_data, data_action, shot: Shot, key_frames, lenses, report: ImportReport):
+def _set_depth_of_field(
+    camera_data, data_action, shot: Shot, plate_rate: float, key_frames, lenses, report: ImportReport
+):
     """Turns depth of field on for a shot whose aperture is open. The f-stop follows the lens,
-    so it is keyed on the lens's frames, in its action."""
-    lens = shot.lens
-    if lens.aperture_diameter_mm <= 0.0:
-        return
-    fstops = [convert.aperture_fstop(lens_mm, lens.aperture_diameter_mm) for lens_mm in lenses]
-    dof = camera_data.dof
-    dof.use_dof = True
-    dof.focus_distance = lens.focus_distance
-    dof.aperture_fstop = fstops[0]
-    _set_fcurve(data_action, camera_data, "dof.aperture_fstop", 0, key_frames, fstops)
+    so it is keyed on the lens's frames, in its action.
 
-    low, high = min(fstops), max(fstops)
-    stops = f"f/{low:.2f}" if f"{low:.2f}" == f"{high:.2f}" else f"f/{low:.2f} to f/{high:.2f}"
-    report.info(
-        f"Depth of field is on: focus at {lens.focus_distance:.3f} m, {stops} for the "
-        f"{lens.aperture_diameter_mm:g} mm aperture."
+    A lens with keys changed during the shot. Each scene frame then takes the focus distance
+    and the aperture of the latest key on or before the plate frame it shows: the focus
+    distance is keyed too, and a frame whose aperture is closed has depth of field keyed off,
+    held, so depth of field is on for the frames whose aperture is open and no others.
+    """
+    lens = shot.lens
+    dof = camera_data.dof
+    if not lens.keys:
+        if lens.aperture_diameter_mm <= 0.0:
+            return
+        fstops = [convert.aperture_fstop(lens_mm, lens.aperture_diameter_mm) for lens_mm in lenses]
+        dof.use_dof = True
+        dof.focus_distance = lens.focus_distance
+        dof.aperture_fstop = fstops[0]
+        _set_fcurve(data_action, camera_data, "dof.aperture_fstop", 0, key_frames, fstops)
+        report.info(
+            f"Depth of field is on: focus at {lens.focus_distance:.3f} m, {_fstop_range(fstops)} for the "
+            f"{lens.aperture_diameter_mm:g} mm aperture."
+        )
+        return
+
+    held = lens_by_frame(shot, plate_rate)
+    focuses = [focus for focus, _ in held]
+    apertures = [aperture for _, aperture in held]
+    open_fstops = [
+        convert.aperture_fstop(lens_mm, aperture) for lens_mm, aperture in zip(lenses, apertures) if aperture > 0.0
+    ]
+    if not open_fstops:
+        return
+    # A frame whose aperture is closed has no f-stop of its own. It takes the one of the open
+    # frame before it, or of the first open frame, and depth of field is off on it.
+    fstops = []
+    current = open_fstops[0]
+    for lens_mm, aperture in zip(lenses, apertures):
+        if aperture > 0.0:
+            current = convert.aperture_fstop(lens_mm, aperture)
+        fstops.append(current)
+
+    dof.use_dof = apertures[0] > 0.0
+    dof.focus_distance = focuses[0]
+    dof.aperture_fstop = fstops[0]
+    _set_fcurve(data_action, camera_data, "dof.focus_distance", 0, key_frames, focuses)
+    _set_fcurve(data_action, camera_data, "dof.aperture_fstop", 0, key_frames, fstops)
+    closed = sum(1 for aperture in apertures if aperture <= 0.0)
+    if closed:
+        _set_fcurve(
+            data_action,
+            camera_data,
+            "dof.use_dof",
+            0,
+            key_frames,
+            [1.0 if aperture > 0.0 else 0.0 for aperture in apertures],
+            interpolation="CONSTANT",
+        )
+
+    def spread(values, pattern):
+        low, high = min(values), max(values)
+        if pattern.format(low) == pattern.format(high):
+            return pattern.format(low)
+        return f"keyed from {pattern.format(low)} to {pattern.format(high)}"
+
+    open_apertures = [aperture for aperture in apertures if aperture > 0.0]
+    message = (
+        f"Depth of field is on: focus {spread(focuses, '{:.3f}')} m, {_fstop_range(open_fstops)} for the aperture "
+        f"{spread(open_apertures, '{:g}')} mm, from the {len(lens.keys)} key(s) of the shot's lens."
     )
+    if closed:
+        message += f" It is keyed off on {closed} frame(s) whose aperture is closed."
+    report.info(message)
+
+
+def _fstop_range(fstops) -> str:
+    low, high = min(fstops), max(fstops)
+    return f"f/{low:.2f}" if f"{low:.2f}" == f"{high:.2f}" else f"f/{low:.2f} to f/{high:.2f}"
 
 
 def _load_plate(shot: Shot, report: ImportReport, label: str):
@@ -351,7 +451,7 @@ def _import_gltf(collection, path, name: str, local_to_world, label: str):
     return root, imported
 
 
-def _import_meshes(context, collection, shot: Shot, report: ImportReport, label: str):
+def _import_meshes(context, collection, shot: Shot, report: ImportReport, label: str, plate_rate: float = 0.0):
     material = None
     if shot.meshes:
         # A collection of their own inside the shot's, which the matte's view layer sets apart
@@ -375,6 +475,9 @@ def _import_meshes(context, collection, shot: Shot, report: ImportReport, label:
                 obj.data.materials.append(material)
 
         report.mesh_roots.append(root)
+        _key_track(
+            root, f"{mesh.name} Root", mesh.track, convert.mesh_matrix_to_blender, shot, plate_rate, report, label
+        )
         if mesh.cull_mode != "none":
             report.info(
                 f"The mesh '{mesh.name}' has the cull mode '{mesh.cull_mode}', which the import does not apply: "
@@ -1424,12 +1527,15 @@ def _shape_picture(
     return materials[key]
 
 
-def _picture_card(collection, shot: Shot, shape, faces, plate_frame_count, report, label, movies, materials):
+def _picture_card(
+    collection, shot: Shot, shape, faces, plate_frame_count, report, label, movies, materials, plate_rate
+):
     """A quad's plane or a box's mesh, built in the shape's own space and showing its picture."""
     name = _name(shape.name, label)
     obj = bpy.data.objects.new(name, _faces_mesh(name, faces))
     collection.objects.link(obj)
     obj.matrix_world = Matrix(convert.shape_matrix_to_blender(shape.local_to_world))
+    _key_track(obj, shape.name, shape.track, convert.shape_matrix_to_blender, shot, plate_rate, report, label)
     if not shape.casts_shadow:
         for visibility in SHAPE_HIDDEN_FROM_RAYS:
             setattr(obj, visibility, False)
@@ -1450,8 +1556,12 @@ def add_shapes(
     label: str = "",
     movies: dict | None = None,
     materials: dict | None = None,
+    plate_rate: float = 0.0,
 ):
     """A plane per quad shape, showing its texture movie as an emission.
+
+    A quad that moved during the shot is keyed from its track (_key_track), on the frames the
+    camera is keyed on at plate_rate.
 
     A plane is a picture card and nothing more: it is not a shadow catcher and it renders both
     faces. One that casts no shadow is seen only by the camera, so it neither shadows nor
@@ -1468,7 +1578,9 @@ def add_shapes(
     for shape in shot.shapes:
         faces = [convert.quad_corners(shape.width, shape.height)]
         report.shapes.append(
-            _picture_card(collection, shot, shape, faces, plate_frame_count, report, label, movies, materials)
+            _picture_card(
+                collection, shot, shape, faces, plate_frame_count, report, label, movies, materials, plate_rate
+            )
         )
 
 
@@ -1480,6 +1592,7 @@ def add_boxes(
     label: str = "",
     movies: dict | None = None,
     materials: dict | None = None,
+    plate_rate: float = 0.0,
 ):
     """A mesh per box shape, each of its six faces showing the whole picture as the editor
     lays it on (convert.box_faces). Its material and its shadow are a quad's."""
@@ -1488,7 +1601,9 @@ def add_boxes(
     for box in shot.boxes:
         faces = convert.box_faces(box.size_x, box.size_y, box.size_z)
         report.boxes.append(
-            _picture_card(collection, shot, box, faces, plate_frame_count, report, label, movies, materials)
+            _picture_card(
+                collection, shot, box, faces, plate_frame_count, report, label, movies, materials, plate_rate
+            )
         )
 
 
@@ -1517,6 +1632,7 @@ def add_models(
     label: str = "",
     movies: dict | None = None,
     materials: dict | None = None,
+    plate_rate: float = 0.0,
 ):
     """The meshes of each model shape, imported and placed as the shot's other meshes are,
     under an empty named '<name> Root'.
@@ -1569,6 +1685,9 @@ def add_models(
         for datablock in imported + list(own):
             datablock.name = _name(f"{model.name} {_file_name(datablock, label)}", label)
         report.models.append(root)
+        _key_track(
+            root, f"{model.name} Root", model.track, convert.mesh_matrix_to_blender, shot, plate_rate, report, label
+        )
 
     if shot.models:
         # The meshes' world matrices follow their new parents
@@ -1581,7 +1700,7 @@ def _stencil_faces(stencil: ShotStencil):
     return convert.box_faces(*stencil.size)
 
 
-def add_stencils(collection, shot: Shot, report: ImportReport, label: str = ""):
+def add_stencils(collection, shot: Shot, report: ImportReport, label: str = "", plate_rate: float = 0.0):
     """A mesh per quad or box stencil, a shadow catcher with the catcher material, as the
     shot's occlusion meshes are: it takes the character's shadow and hides what stands behind
     it. It does so from every side. A stencil's cull mode and a quad's single side are named
@@ -1592,6 +1711,7 @@ def add_stencils(collection, shot: Shot, report: ImportReport, label: str = ""):
         obj = bpy.data.objects.new(name, _faces_mesh(name, _stencil_faces(stencil)))
         collection.objects.link(obj)
         obj.matrix_world = Matrix(convert.shape_matrix_to_blender(stencil.local_to_world))
+        _key_track(obj, stencil.name, stencil.track, convert.shape_matrix_to_blender, shot, plate_rate, report, label)
         obj.is_shadow_catcher = True
         obj.data.materials.append(_catcher_material())
         report.stencils.append(obj)
@@ -1616,6 +1736,7 @@ def add_surfaces(
     report: ImportReport,
     label: str = "",
     movies: dict | None = None,
+    plate_rate: float = 0.0,
 ):
     """A mesh per surface shape, showing its texture movie as an emission cut out by its alpha.
 
@@ -1674,6 +1795,11 @@ def add_surfaces(
         meshes[0].name = name
         meshes[0].data.name = name
         report.surfaces.append(meshes[0])
+        # The empty carries the surface's transform over the shot. The mesh is the one the
+        # surface had when the shot began.
+        _key_track(
+            root, f"{surface.name} Root", surface.track, convert.mesh_matrix_to_blender, shot, plate_rate, report, label
+        )
 
     if shot.surfaces:
         # The meshes' world matrices follow their new parents
@@ -1715,7 +1841,8 @@ def _spot_light(light: ShotLight, keys: list, name: str, label: str):
 
 
 def add_lights(collection, shot: Shot, plate_rate: float, report: ImportReport, label: str = ""):
-    """A spot light per light of the shot, where the light stood when the shot began.
+    """A spot light per light of the shot, where the light stood when the shot began, and
+    keyed from its track when it moved.
 
     Its colour and power are keyed, each key held until the next, on the scene frame the
     camera is keyed on for the plate frame the key names. A light that is dark for the whole
@@ -1732,6 +1859,7 @@ def add_lights(collection, shot: Shot, plate_rate: float, report: ImportReport, 
         obj = bpy.data.objects.new(name, _spot_light(light, keys, name, label))
         collection.objects.link(obj)
         obj.matrix_world = Matrix(convert.light_matrix_to_blender(light.local_to_world))
+        _key_track(obj, light.name, light.track, convert.light_matrix_to_blender, shot, plate_rate, report, label)
         report.lights.append(obj)
 
 
@@ -1796,8 +1924,9 @@ def _pixel_grid_material(grid: ShotPixelGrid, image, rows_by_frame: list, name: 
 
 
 def add_pixel_grids(collection, shot: Shot, plate_rate: float, report: ImportReport, label: str = ""):
-    """A panel per pixel grid of the shot, where the grid stood when the shot began: one mesh
-    with a face per pixel, in the grid's own space, lit from the grid's image.
+    """A panel per pixel grid of the shot, where the grid stood when the shot began and keyed
+    from its track when it moved: one mesh with a face per pixel, in the grid's own space, lit
+    from the grid's image.
 
     Each scene frame reads the image row of the plate frame the camera is keyed on for it, so
     the panel changes on the frame the plate shows the change, as a spot light's keys do.
@@ -1824,6 +1953,7 @@ def add_pixel_grids(collection, shot: Shot, plate_rate: float, report: ImportRep
         )
         collection.objects.link(obj)
         obj.matrix_world = Matrix(convert.shape_matrix_to_blender(grid.local_to_world))
+        _key_track(obj, grid.name, grid.track, convert.shape_matrix_to_blender, shot, plate_rate, report, label)
         obj.data.materials.append(_pixel_grid_material(grid, image, rows_by_frame, name, label))
         report.pixel_grids.append(obj)
 
@@ -1953,17 +2083,17 @@ def _build(
     camera = _build_camera(scene, collection, shot, plate_rate, report, label)
     if clip is not None:
         _show_plate(camera, shot, clip, plate_rate, report)
-    _import_meshes(context, collection, shot, report, label)
+    _import_meshes(context, collection, shot, report, label, plate_rate)
     _import_avatars(context, collection, shot, plate_rate, report, label, avatar_shading)
     add_sound_strips(scene, shot, plate_rate, report, label)
     plate_frame_count = clip.frame_duration if clip is not None else 0
     movies = {}
     materials = {}
-    add_shapes(collection, shot, plate_frame_count, report, label, movies, materials)
-    add_boxes(collection, shot, plate_frame_count, report, label, movies, materials)
-    add_models(context, collection, shot, plate_frame_count, report, label, movies, materials)
-    add_surfaces(context, collection, shot, plate_frame_count, report, label, movies)
-    add_stencils(collection, shot, report, label)
+    add_shapes(collection, shot, plate_frame_count, report, label, movies, materials, plate_rate)
+    add_boxes(collection, shot, plate_frame_count, report, label, movies, materials, plate_rate)
+    add_models(context, collection, shot, plate_frame_count, report, label, movies, materials, plate_rate)
+    add_surfaces(context, collection, shot, plate_frame_count, report, label, movies, plate_rate)
+    add_stencils(collection, shot, report, label, plate_rate)
     add_lights(collection, shot, plate_rate, report, label)
     add_pixel_grids(collection, shot, plate_rate, report, label)
     if _build_world(scene, shot, label) is None:
@@ -1981,6 +2111,13 @@ def _build(
 
     if not shot.meshes and not shot.stencils:
         report.warn("The shot carries no meshes or stencils, so nothing catches shadows or hides the character.")
+
+    if report.tracked:
+        names = ", ".join(f"'{obj.name}'" for obj in report.tracked)
+        report.info(
+            f"{len(report.tracked)} object(s) moved during the shot and are keyed on every frame from their "
+            f"transform tracks: {names}."
+        )
 
     return report
 

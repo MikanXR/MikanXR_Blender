@@ -9,6 +9,8 @@ With content, the shot carries box and model shapes, a stencils block, a cull mo
 mesh, and pixel grids in its lights.json with their images, so it goes with shapes and lights.
 With a matte, the shot carries the matte member and a label image per frame, with one removed
 and one added rectangle that move from frame to frame.
+With motion, the shot carries a tracks.bin and a track on its mesh and on some of each kind of
+content it has, and its lens member, when it has one, carries keys.
 """
 
 from __future__ import annotations
@@ -822,6 +824,63 @@ def write_matte(folder: Path, frame_count):
 # The lens member of a shot with depth of field. The single shot has no lens member, so it
 # reads as the default, and the recording's first shot carries this one.
 LENS = {"focus_distance": 2.2, "aperture_diameter_mm": 12.5}
+# The keys the lens member carries with motion: [plate frame, focus distance, aperture
+# diameter in mm]. The first holds the member's own values. The focus is pulled, the aperture
+# closes for one frame and opens wider, and the last key is held to the shot's end.
+LENS_KEYS = [[0, 2.2, 12.5], [1, 2.6, 12.5], [2, 2.6, 0.0], [3, 3.1, 20.0]]
+
+TRACKS_FILE = "tracks.bin"
+# The names of what moves in a shot with motion, by where its entry is listed. A name is
+# (variant, with scale): the variant sets the motion apart from the others', and with scale
+# the item also changes size along its axes from frame to frame.
+MOVING_MESHES = {"Table": (0, False)}
+MOVING_SHAPES = {
+    "SHP_TierList": (1, True),
+    "SHP_Character": (2, False),
+    "SHP_Crate": (3, False),
+    "SHP_Billboard": (4, True),
+}
+MOVING_STENCILS = {"STN_Window": (5, False), "STN_Desk": (6, True)}
+MOVING_LIGHTS = {"LIGHT_gen_0": (7, False), "GRID_Panel": (8, False)}
+
+
+def moving_transform(base, frame_index, variant, with_scale=False):
+    """An item's transform on a plate frame of a shot with motion: the base transform moved,
+    turned about an axis of the item's own and, with scale, scaled along its own axes. Frame 0
+    is the base itself."""
+    x, y, z, w = _axis_angle_quaternion(
+        (1.0, 0.5 + variant % 3, 0.3), math.radians((6.0 + 2.0 * variant) * frame_index)
+    )
+    turn = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ]
+    scale = (1.0 + 0.1 * frame_index, 1.0 + 0.05 * frame_index, 1.0 - 0.05 * frame_index) if with_scale else (1.0,) * 3
+    move = (0.03 * frame_index * (1 + variant % 2), 0.02 * frame_index, -0.015 * frame_index * (1 + variant % 4))
+    moved = [
+        [sum(base[row][k] * turn[k][column] for k in range(3)) * scale[column] for column in range(3)]
+        + [base[row][3] + move[row]]
+        for row in range(3)
+    ]
+    return moved + [[0.0, 0.0, 0.0, 1.0]]
+
+
+def pack_track(matrices) -> bytes:
+    """tracks.bin's bytes for one track: a float32 matrix per plate frame, row major."""
+    return b"".join(struct.pack("<16f", *_flatten(matrix)) for matrix in matrices)
+
+
+def _add_tracks(entries, moving, frame_count, tracks: bytearray):
+    """Gives each entry named in moving a track, appended to the bytes of tracks.bin."""
+    for entry in entries:
+        if entry["name"] not in moving:
+            continue
+        variant, with_scale = moving[entry["name"]]
+        values = entry["transform"]
+        base = [values[0:4], values[4:8], values[8:12], values[12:16]]
+        entry["track"] = {"offset": len(tracks)}
+        tracks += pack_track(moving_transform(base, index, variant, with_scale) for index in range(frame_count))
 
 
 def write_synthetic_shot(
@@ -836,8 +895,11 @@ def write_synthetic_shot(
     with_lens=False,
     with_content=False,
     with_matte=False,
+    with_motion=False,
 ) -> Path:
     folder = Path(folder)
+    # The bytes of tracks.bin, which each moving entry's track is appended to
+    tracks = bytearray()
     (folder / "meshes").mkdir(parents=True, exist_ok=True)
 
     (folder / "plate.mp4").write_bytes(b"not a movie")
@@ -892,6 +954,8 @@ def write_synthetic_shot(
 
     if with_lens:
         manifest["lens"] = dict(LENS)
+        if with_motion:
+            manifest["lens"]["keys"] = [list(key) for key in LENS_KEYS]
 
     if with_lighting:
         lighting = {
@@ -944,11 +1008,20 @@ def write_synthetic_shot(
         table = lights_table(frame_count)
         if with_content:
             table["lights"].extend(write_pixel_grids(folder, frame_count))
+        if with_motion:
+            _add_tracks(table["lights"], MOVING_LIGHTS, frame_count, tracks)
         (folder / "lights.json").write_text(json.dumps(table), encoding="utf-8")
         manifest["lights"] = "lights.json"
 
     if with_matte:
         manifest["matte"] = write_matte(folder, frame_count)
+
+    if with_motion:
+        _add_tracks(manifest["meshes"], MOVING_MESHES, frame_count, tracks)
+        _add_tracks(manifest.get("shapes", []), MOVING_SHAPES, frame_count, tracks)
+        _add_tracks(manifest.get("stencils", []), MOVING_STENCILS, frame_count, tracks)
+        (folder / TRACKS_FILE).write_bytes(bytes(tracks))
+        manifest["tracks"] = {"file": TRACKS_FILE, "frame_count": frame_count}
 
     (folder / "shot.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return folder
@@ -980,8 +1053,8 @@ def write_synthetic_recording(
     folder, with_shapes=False, with_lights=False, with_surfaces=False, with_content=False
 ) -> Path:
     """A recording of two version 2 shots that share one mesh in shared/meshes. The first
-    has the avatar, whose model is in shared/avatars, the audio stems and the lens member,
-    which the second leaves out. With shapes, each
+    has the avatar, whose model is in shared/avatars, the audio stems, the lens member with
+    its keys and the transform tracks, which the second leaves out. With shapes, each
     shot carries the shapes and textures blocks. With surfaces, each carries the surfaces,
     whose mesh is shared too. With lights, each names a lights.json. With content, each
     carries the boxes, the models, whose mesh is shared, the stencils and the pixel grids."""
@@ -999,6 +1072,7 @@ def write_synthetic_recording(
             with_surfaces=with_surfaces,
             with_lens=full,
             with_content=with_content,
+            with_motion=index == 0,
         )
         manifest_path = shot_folder / "shot.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
