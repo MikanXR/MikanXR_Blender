@@ -12,4 +12,4 @@ blender_version_min = "5.0.0"
 license = ["SPDX:MIT"]
 
 [permissions]
-files = "Read the shot folder: the plate movie, camera track, meshes and lighting"
+files = "Read the shot folder, and write resampled audio stems into it"

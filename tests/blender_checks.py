@@ -13,15 +13,19 @@ reads the middle plate frame, or the one --frame gives, counted from 0. Each --b
 shape whose movie holds no picture on that frame, which must then show and shade nothing.
 """
 
+import array
 import dataclasses
 import json
 import math
+import os
 import struct
 import re
 import shutil
 import sys
 import tempfile
+import time
 import types
+import wave
 from pathlib import Path
 
 import bmesh
@@ -34,11 +38,12 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "tests"))
 
 import synthetic_shot  # noqa: E402
-from mikanxr_blender import build_scene, convert, operators  # noqa: E402
+from mikanxr_blender import build_scene, compositor, convert, operators, wav  # noqa: E402
 from mikanxr_blender.shot import (  # noqa: E402
     MANIFEST_NAME,
     RECORDING_MANIFEST_NAME,
     TEXTURE_LAYOUT_COLOR_ALPHA,
+    AudioStem,
     ShotAudio,
     avatar_records_by_frame,
     first_frame_showing,
@@ -46,6 +51,7 @@ from mikanxr_blender.shot import (  # noqa: E402
     light_keys_by_frame,
     load_recording,
     load_shot,
+    plate_frames_by_frame,
     records_by_frame,
 )
 
@@ -397,9 +403,19 @@ def check_avatar_keying(scene, shot):
     bpy.data.objects.remove(mesh)
 
 
+def stem_drifts(stem):
+    """Whether the import resamples a stem: its sound is over the tolerance from its picture."""
+    if len(stem.anchors) < 2:
+        return False
+    worst = convert.stem_worst_offset_ms(stem.anchors, stem.sample_rate, stem.frame_count)
+    return abs(worst) > build_scene.STEM_DRIFT_TOLERANCE_MS
+
+
 def check_sound_strips(scene, shot, report):
     """Each stem whose file the shot holds has a strip of its name, from the frame that shows
-    the plate's first frame, on a channel of its own, as long as the stem."""
+    the plate's first frame, on a channel of its own. A stem that drifts plays from its
+    corrected copy in the shot folder, which is as long as the anchors make the stem, and any
+    other from its own file."""
     stems = [stem for stem in shot.audio.stems if stem.path.is_file()] if shot.audio is not None else []
     editor = scene.sequence_editor
     strips = [strip for strip in editor.strips if strip.type == "SOUND"] if editor is not None else []
@@ -413,17 +429,38 @@ def check_sound_strips(scene, shot, report):
         if strip is None:
             check(False, f"no sound strip named '{stem.label}'")
             continue
-        expected_duration = stem.frame_count * plate_rate / stem.sample_rate
+        drifts = stem_drifts(stem)
+        corrected = build_scene.corrected_stem_path(shot, stem)
+        played = corrected if drifts else stem.path
+        frame_count = stem.frame_count
+        if drifts:
+            frame_count = convert.corrected_stem_frame_count(stem.anchors, stem.sample_rate, stem.frame_count)
+            check(corrected in report.corrected_stems, f"the report does not hold the corrected stem '{stem.label}'")
+            if corrected.is_file():
+                layout = wav.read_layout(corrected)
+                source = wav.read_layout(stem.path)
+                check(
+                    (layout.sample_rate, layout.channel_count, layout.bits, layout.is_float)
+                    == (source.sample_rate, source.channel_count, source.bits, source.is_float),
+                    f"the corrected stem '{stem.label}' is not in the stem's sample format",
+                )
+                check(
+                    layout.frame_count == frame_count,
+                    f"the corrected stem '{stem.label}' holds {layout.frame_count} frames, and the anchors give {frame_count}",
+                )
+            else:
+                check(False, f"the stem '{stem.label}' drifts and has no corrected file")
+        expected_duration = frame_count * plate_rate / stem.sample_rate
         print(
             f"sound strip {strip.name}: channel {strip.channel}, frames {strip.left_handle} to {strip.right_handle}, "
-            f"{strip.sound.samplerate} Hz, stem is {expected_duration:.2f} frames"
+            f"{strip.sound.samplerate} Hz, {'corrected, ' if drifts else ''}its file is {expected_duration:.2f} frames"
         )
         check(strip.type == "SOUND", f"the strip '{stem.label}' is not a sound strip")
-        check(Path(bpy.path.abspath(strip.sound.filepath)) == stem.path, f"the strip '{stem.label}' plays another file")
+        check(Path(bpy.path.abspath(strip.sound.filepath)) == played, f"the strip '{stem.label}' plays another file")
         check(strip.left_handle == start_frame, f"the strip '{stem.label}' starts on {strip.left_handle}, not {start_frame}")
         check(
             abs(strip.duration - expected_duration) <= 1.0,
-            f"the strip '{stem.label}' is {strip.duration} frames long, and its stem is {expected_duration:.2f}",
+            f"the strip '{stem.label}' is {strip.duration} frames long, and its file is {expected_duration:.2f}",
         )
         check(strip.sound.samplerate == stem.sample_rate, f"the strip '{stem.label}' has another sample rate")
         check(strip.channel not in channels, f"the strip '{stem.label}' shares channel {strip.channel}")
@@ -432,6 +469,333 @@ def check_sound_strips(scene, shot, report):
             any(f"'{stem.label}' ran at" in info for info in report.infos),
             f"the drift of the stem '{stem.label}' was not reported",
         )
+
+
+# A stem of three minutes whose device ran 0.1 percent fast for 100 seconds and 0.05 percent
+# slow for the last 80, with an anchor a second
+DRIFT_RATE = 48000
+DRIFT_ANCHORS = [(48048 * second, 1000000 * second) for second in range(101)] + [
+    (48048 * 100 + 47976 * second, 1000000 * (100 + second)) for second in range(1, 81)
+]
+DRIFT_FRAME_COUNT = DRIFT_ANCHORS[-1][0]
+# A click reaches this many frames to each side of its centre
+CLICK_HALF_WIDTH = 16
+# How far, in frames, a click may sit from where the anchors put it
+CLICK_TOLERANCE = 0.01
+# A click on an anchor every ten seconds, some between anchors, and one that ends as the
+# stem does
+DRIFT_CLICKS = (
+    [48048 * 10 * step for step in range(1, 10)]
+    + [48048 * 100 + 47976 * 10 * step for step in range(1, 8)]
+    + [1234567, 4000001, 6543210, DRIFT_FRAME_COUNT - 1 - 2 * CLICK_HALF_WIDTH]
+)
+# A click where the slope turns. Its two halves are read at different rates, which moves the
+# centre of its samples, so it is held by its highest sample.
+DRIFT_TURN_CLICK = 48048 * 100
+
+
+def click_shape():
+    """A click's samples over one of full scale, a raised cosine, from CLICK_HALF_WIDTH
+    frames before its centre to as many after. It is smooth, so the centre of its samples
+    is the click's place to far under a frame whatever rate it is read at."""
+    return [
+        0.5 * (1.0 + math.cos(math.pi * step / (CLICK_HALF_WIDTH + 1)))
+        for step in range(-CLICK_HALF_WIDTH, CLICK_HALF_WIDTH + 1)
+    ]
+
+
+def click_position(samples, channel_count, channel, expected):
+    """Where a click sits in interleaved samples, in frames: the centre of the samples
+    around the frame it is expected on, each weighted by its value. None when the samples
+    there are silent."""
+    middle = round(expected)
+    first = max(0, middle - 2 * CLICK_HALF_WIDTH)
+    last = min(len(samples) // channel_count, middle + 2 * CLICK_HALF_WIDTH + 1)
+    values = [samples[frame * channel_count + channel] for frame in range(first, last)]
+    total = sum(values)
+    if total == 0:
+        return None
+    return sum(frame * value for frame, value in zip(range(first, last), values)) / total
+
+
+def check_clicks(samples, channel_count, anchors, sample_rate, clicks, turn_click, name):
+    """Each click of a stem is in its corrected copy on the frame of its plate time, in the
+    first channel and, reversed, in the second. The click on a turn of the slope has its
+    highest sample on that frame."""
+    expected = convert.plate_time_at_stem_frame(anchors, turn_click) * sample_rate / 1.0e6
+    near = range(round(expected) - CLICK_HALF_WIDTH, round(expected) + CLICK_HALF_WIDTH + 1)
+    highest = max(near, key=lambda frame: samples[frame * channel_count])
+    check(
+        abs(highest - expected) < 1.0,
+        f"{name}: the click of stem frame {turn_click} peaks on frame {highest}, and the anchors put it on {expected:.4f}",
+    )
+    worst = 0.0
+    for click in clicks:
+        expected = convert.plate_time_at_stem_frame(anchors, click) * sample_rate / 1.0e6
+        for channel in range(min(channel_count, 2)):
+            found = click_position(samples, channel_count, channel, expected)
+            if found is None:
+                check(False, f"{name}: the click of stem frame {click} is not near frame {expected:.3f}")
+                continue
+            check(
+                abs(found - expected) <= CLICK_TOLERANCE,
+                f"{name}: the click of stem frame {click} is on frame {found:.4f} of channel {channel}, and the anchors put it on {expected:.4f}",
+            )
+            worst = max(worst, abs(found - expected))
+    return worst
+
+
+def write_click_stem(path, layout, frame_count, clicks):
+    """A silent WAV with a click centred on each of the given frames, half of full scale in
+    the first channel and the reverse of it in the second, written without numpy."""
+    size = layout.bits // 8
+    peak = 0.5 if layout.is_float else float(1 << (layout.bits - 2))
+    data = bytearray(frame_count * layout.frame_bytes)
+    for click in clicks:
+        for step, height in enumerate(click_shape()):
+            for channel in range(layout.channel_count):
+                value = height * (-peak if channel == 1 else peak)
+                sample = struct.pack("<f", value) if layout.is_float else round(value).to_bytes(size, "little", signed=True)
+                at = (click - CLICK_HALF_WIDTH + step) * layout.frame_bytes + channel * size
+                data[at : at + size] = sample
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(wav.header(layout, frame_count))
+        handle.write(data)
+        if len(data) % 2:
+            handle.write(b"\0")
+
+
+def read_wav_samples(path):
+    """A WAV file's layout and its interleaved samples as numbers, decoded without numpy."""
+    layout = wav.read_layout(path)
+    with open(path, "rb") as handle:
+        handle.seek(layout.data_offset)
+        raw = handle.read(layout.frame_count * layout.frame_bytes)
+    if layout.is_float:
+        return layout, array.array("f", raw)
+    if layout.bits == 16:
+        return layout, array.array("h", raw)
+    size = layout.bits // 8
+    return layout, [int.from_bytes(raw[at : at + size], "little", signed=True) for at in range(0, len(raw), size)]
+
+
+def drift_shot(shot, folder, stems):
+    """A synthetic shot in a folder of its own that holds the given (stem file, anchors) pairs."""
+    synthetic_shot.write_synthetic_shot(folder, with_audio=False)
+    described = []
+    for path, anchors in stems:
+        layout = wav.read_layout(path)
+        described.append(
+            AudioStem(
+                label=path.stem,
+                kind="input",
+                path=path,
+                sample_rate=layout.sample_rate,
+                channel_count=layout.channel_count,
+                sample_format="s16",
+                frame_count=layout.frame_count,
+                anchors=anchors,
+            )
+        )
+    return dataclasses.replace(load_shot(folder), audio=ShotAudio(stems=described))
+
+
+def import_stems(shot, name):
+    """The sound strips of a shot in a new scene, with the report of making them."""
+    scene = bpy.data.scenes.new(name)
+    scene.render.fps = 30
+    report = build_scene.ImportReport()
+    build_scene.add_sound_strips(scene, shot, 30.0, report)
+    for line in report.warnings + report.infos:
+        print(f"{name}: {line}")
+    return scene, report
+
+
+def check_stem_resample_proof(work_dir):
+    """The resample the import corrects a stem with, held to a stem of known drift.
+
+    Blender's aud module was tried first and is not used. Its resample runs at one rate, so a
+    map of two slopes took a limit, a pitch and a resample per segment, joined: with two
+    segments every click came out 2 frames off, and with a segment per anchor a click went
+    missing and others were 33 frames off. Its writer repeats the last buffer of every file,
+    and fails when the length is a whole number of buffers. So the stem's frames are read and
+    written here and worked out with numpy. This check is the proof that kept: a three minute
+    stereo stem at 48 kHz comes out of write_corrected_stem with the length the anchors give
+    and every click within CLICK_TOLERANCE of a frame of its plate time, on the anchors,
+    between them and at the stem's end, and the click where the slope turns on its frame.
+    """
+    folder = Path(work_dir) / "drift proof"
+    folder.mkdir()
+    stem_path = folder / "clicks.wav"
+    samples = array.array("h", bytes(DRIFT_FRAME_COUNT * 4))
+    for click in DRIFT_CLICKS + [DRIFT_TURN_CLICK]:
+        for step, height in enumerate(click_shape()):
+            samples[2 * (click - CLICK_HALF_WIDTH + step)] = round(16000 * height)
+            samples[2 * (click - CLICK_HALF_WIDTH + step) + 1] = -round(16000 * height)
+    # Written and read back by the standard library, so the import's own reading and writing
+    # of samples is checked against another
+    with wave.open(str(stem_path), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(DRIFT_RATE)
+        handle.writeframes(samples.tobytes())
+
+    corrected_path = folder / "corrected.wav"
+    started = time.perf_counter()
+    layout = build_scene.write_corrected_stem(stem_path, DRIFT_ANCHORS, corrected_path)
+    elapsed = time.perf_counter() - started
+    with wave.open(str(corrected_path), "rb") as handle:
+        described = (handle.getnchannels(), handle.getsampwidth(), handle.getframerate(), handle.getnframes())
+        corrected = array.array("h", handle.readframes(handle.getnframes()))
+    expected_frames = 180 * DRIFT_RATE
+    check(described == (2, 2, DRIFT_RATE, expected_frames), f"the corrected proof stem is {described}")
+    check(layout.frame_count == expected_frames, "write_corrected_stem returned another length than it wrote")
+    worst = check_clicks(corrected, 2, DRIFT_ANCHORS, DRIFT_RATE, DRIFT_CLICKS, DRIFT_TURN_CLICK, "proof stem")
+    # Nothing but the clicks: the silence between them stays silent
+    loud = sum(1 for value in corrected if value != 0)
+    check(
+        loud <= (len(DRIFT_CLICKS) + 1) * 2 * (2 * CLICK_HALF_WIDTH + 5),
+        f"the corrected proof stem has {loud} samples that are not silent",
+    )
+    print(
+        f"stem resample proof: {DRIFT_FRAME_COUNT} frames to {described[3]} in {elapsed:.2f} s, "
+        f"worst click {worst:.5f} frames from its plate time"
+    )
+    return stem_path
+
+
+# (name, layout, frame count): the sample formats a stem can have that the proof stem does not
+STEM_FORMATS = [
+    ("s24 mono", wav.WavLayout(8000, 1, 24, False), 16000),
+    ("s32 stereo", wav.WavLayout(44100, 2, 32, False), 88200),
+    ("f32 stereo extensible", wav.WavLayout(96000, 2, 32, True, extensible=True, channel_mask=0x3), 192000),
+    ("s24 of six channels", wav.WavLayout(48000, 6, 24, False, extensible=True, channel_mask=0x3F), 96000),
+]
+
+
+def check_stem_sample_formats(work_dir):
+    """A stem of each sample format is corrected into a file of that format, with its clicks
+    on the frames of their plate times, that Blender reads as sound."""
+    folder = Path(work_dir) / "drift formats"
+    scene = bpy.data.scenes.new("drift formats")
+    scene.render.fps = 30
+    editor = scene.sequence_editor_create()
+    for index, (name, layout, frame_count) in enumerate(STEM_FORMATS):
+        rate = layout.sample_rate
+        # A device 1 percent fast for a second, then 0.5 percent slow
+        anchors = [(0, 0), (rate + rate // 100, 1000000), (2 * rate + rate // 100 - rate // 200, 2000000)]
+        clicks = [100, rate // 2 + 1, frame_count - rate // 3, frame_count - 1 - 2 * CLICK_HALF_WIDTH]
+        turn_click = anchors[1][0]
+        stem_path = folder / f"stem {index}.wav"
+        write_click_stem(stem_path, layout, frame_count, clicks + [turn_click])
+        corrected_path = folder / "corrected" / f"stem {index}.wav"
+        build_scene.write_corrected_stem(stem_path, anchors, corrected_path)
+        found, samples = read_wav_samples(corrected_path)
+        expected = dataclasses.replace(
+            layout,
+            frame_count=convert.corrected_stem_frame_count(anchors, rate, frame_count),
+            data_offset=found.data_offset,
+        )
+        check(found == expected, f"{name}: the corrected stem is {found}, not {expected}")
+        worst = check_clicks(samples, layout.channel_count, anchors, rate, clicks, turn_click, name)
+        strip = editor.strips.new_sound(name=name, filepath=str(corrected_path), channel=index + 1, frame_start=1)
+        check(strip.sound.samplerate == rate, f"{name}: Blender reads the corrected stem at {strip.sound.samplerate} Hz")
+        check(
+            abs(strip.duration - expected.frame_count * 30.0 / rate) <= 1.0,
+            f"{name}: Blender reads the corrected stem as {strip.duration} frames at 30 fps",
+        )
+        print(f"corrected stem format {name}: {found.frame_count} frames, worst click {worst:.5f} frames off, strip {strip.duration} frames")
+    bpy.data.scenes.remove(scene)
+
+
+def check_stem_drift_correction(shot, work_dir):
+    """A stem that drifts gets a corrected copy in the shot folder and one strip that plays
+    it, a second import uses the copy as it is, and a newer stem or shot.json has it written
+    again. A stem within the tolerance is played as recorded and leaves no file. Where the
+    copy cannot be written the strip plays the stem, with a warning."""
+    proof_stem = check_stem_resample_proof(work_dir)
+    check_stem_sample_formats(work_dir)
+
+    folder = Path(work_dir) / "drift shot"
+    drifting_path = folder / "audio" / "drifting.wav"
+    steady_path = folder / "audio" / "steady.wav"
+    drifting_path.parent.mkdir(parents=True)
+    shutil.copyfile(proof_stem, drifting_path)
+    write_click_stem(steady_path, wav.WavLayout(48000, 2, 16, False), 48000, [1000, 40000])
+    # 0.5 ms after the picture at its end, inside the tolerance
+    steady_anchors = [(0, 0), (48024, 1000000)]
+    drift = drift_shot(shot, folder, [(drifting_path, DRIFT_ANCHORS), (steady_path, steady_anchors)])
+    drifting, steady = drift.audio.stems
+    check(stem_drifts(drifting) and not stem_drifts(steady), "the drift check's stems are not one of each kind")
+    corrected_path = folder / "audio" / "corrected" / "drifting.wav"
+    check(build_scene.corrected_stem_path(drift, drifting) == corrected_path, "the corrected stem goes somewhere else")
+
+    scene, report = import_stems(drift, "drift first")
+    check(report.corrected_stems == [corrected_path], f"the first import corrected {report.corrected_stems}")
+    check(corrected_path.is_file(), "the first import wrote no corrected stem")
+    check(not (corrected_path.parent / "steady.wav").exists(), "a stem within the tolerance got a corrected file")
+    check(not list(corrected_path.parent.glob("*.part")), "the import left a part file behind")
+    strips = {strip.name: strip for strip in scene.sequence_editor.strips}
+    check(len(strips) == 2, f"the two stems gave {len(strips)} strips")
+    start_frame = first_frame_showing(0, 30.0)
+    for name, played, frames in (("drifting", corrected_path, 180 * DRIFT_RATE), ("steady", steady_path, 48000)):
+        strip = strips.get(name)
+        if strip is None:
+            check(False, f"no strip named '{name}'")
+            continue
+        check(Path(bpy.path.abspath(strip.sound.filepath)) == played, f"the strip '{name}' plays {strip.sound.filepath}")
+        check(strip.left_handle == start_frame, f"the strip '{name}' starts on frame {strip.left_handle}")
+        check(abs(strip.duration - frames * 30.0 / 48000) <= 1.0, f"the strip '{name}' is {strip.duration} frames long")
+    layout, samples = read_wav_samples(corrected_path)
+    check(layout.frame_count == 180 * DRIFT_RATE, f"the corrected stem holds {layout.frame_count} frames")
+    check_clicks(samples, 2, DRIFT_ANCHORS, DRIFT_RATE, DRIFT_CLICKS, DRIFT_TURN_CLICK, "corrected stem")
+    infos = {name: next((info for info in report.infos if f"'{name}' ran at" in info), "") for name in ("drifting", "steady")}
+    # 100 ms after the picture where the slope turns, 60 ms after it at the stem's end
+    check("100.0 ms after" in infos["drifting"], "the report does not give the drifting stem's largest offset")
+    check("the import wrote" in infos["drifting"] and "0.000 ms" in infos["drifting"], "the report does not say the stem was corrected, and how well")
+    check("leaves alone" in infos["steady"] and "0.5 ms after" in infos["steady"], "the report does not say the steady stem is left alone")
+    check(not report.warnings, f"the drift import warned: {report.warnings}")
+
+    written = corrected_path.stat().st_mtime_ns
+    scene, report = import_stems(drift, "drift second")
+    check(corrected_path.stat().st_mtime_ns == written, "a second import wrote the corrected stem again")
+    check(report.corrected_stems == [corrected_path], "a second import did not use the corrected stem")
+    check(any("the import found" in info for info in report.infos), "the report does not say the corrected stem was found")
+    check(
+        Path(bpy.path.abspath(scene.sequence_editor.strips["drifting"].sound.filepath)) == corrected_path,
+        "the second import's strip plays another file",
+    )
+
+    # A stem, then a shot.json, changed after the copy was written
+    for changed in (drifting_path, folder / MANIFEST_NAME):
+        before = corrected_path.stat().st_mtime_ns
+        os.utime(changed, ns=(before + 1000000000, before + 1000000000))
+        _, report = import_stems(drift, f"drift after a newer {changed.name}")
+        check(corrected_path.stat().st_mtime_ns != before, f"a newer {changed.name} left the old corrected stem in use")
+        check(any("the import wrote" in info for info in report.infos), f"the report does not say the stem was corrected again after a newer {changed.name}")
+        # Back before the copy just written, which is then the newest again
+        os.utime(changed, ns=(before, before))
+
+    # A file where the folder of corrected stems would go, which is how a folder that cannot
+    # be written to shows itself here
+    blocked = Path(work_dir) / "drift blocked"
+    blocked_stem = blocked / "audio" / "drifting.wav"
+    blocked_stem.parent.mkdir(parents=True)
+    shutil.copyfile(steady_path, blocked_stem)
+    (blocked / "audio" / "corrected").write_bytes(b"in the way")
+    blocked_shot = drift_shot(shot, blocked, [(blocked_stem, [(0, 0), (48480, 1000000)])])
+    scene, report = import_stems(blocked_shot, "drift blocked")
+    check(not report.corrected_stems, "a stem whose corrected file cannot be written is counted as corrected")
+    check(
+        any("'drifting' is not corrected" in warning and "as recorded" in warning for warning in report.warnings),
+        "a corrected stem that cannot be written gave no warning",
+    )
+    strip = scene.sequence_editor.strips.get("drifting") if scene.sequence_editor is not None else None
+    check(
+        strip is not None and Path(bpy.path.abspath(strip.sound.filepath)) == blocked_stem,
+        "a stem whose corrected file cannot be written is not played as recorded",
+    )
 
 
 def check_unusable_stems_are_skipped(scene, shot, work_dir):
@@ -623,7 +987,7 @@ def check_shapes(scene, shot, report):
         check(any(c.name.startswith(build_scene.COLLECTION_NAME) for c in obj.users_collection), f"{obj.name} is not in the shot's collection")
         check(not obj.is_shadow_catcher, f"{obj.name} is a shadow catcher")
         check(obj not in mesh_objects and obj.parent is None, f"{obj.name} sits among the shot's meshes")
-        check(obj.visible_camera and not obj.visible_shadow and not obj.visible_diffuse, f"{obj.name} is not seen by the camera alone")
+        check_seen_as_it_casts(obj, shape.casts_shadow)
 
         # The mesh: four corners at the size, each with its picture UV
         corners = convert.quad_corners(shape.width, shape.height)
@@ -669,7 +1033,11 @@ def check_shapes(scene, shot, report):
             check(picture is not None, f"{obj.name}: the material is not an emission fed by an image texture")
             if picture is None:
                 continue
-            check(abs(emission.inputs["Strength"].default_value - 1.0) < 1.0e-6, f"{obj.name}: the emission strength is not 1")
+            strength = emission.inputs["Strength"]
+            if shape.casts_shadow:
+                check(strength.links and strength.links[0].from_socket.name == "Is Camera Ray", f"{obj.name} casts a shadow and its emission is not for the camera alone")
+            else:
+                check(not strength.links and abs(strength.default_value - 1.0) < 1.0e-6, f"{obj.name}: the emission strength is not 1")
             image = picture.image
             check(Path(bpy.path.abspath(image.filepath)).resolve() == texture.path, f"{obj.name} shows another movie")
             check(image.source == "MOVIE", f"{obj.name}: the image is not a movie")
@@ -683,8 +1051,8 @@ def check_shapes(scene, shot, report):
             check(user.use_auto_refresh, f"{obj.name}: the movie does not refresh with the frame")
             uv_input = picture.inputs["Vector"].links
             check(uv_input and uv_input[0].from_socket.name == "UV", f"{obj.name}: the picture is not read through the UVs")
-            # One material per texture, shared by the shapes that show it
-            check(materials.setdefault(texture.name, material) is material, f"{obj.name} does not share its texture's material")
+            # One material per texture, shared by the shapes that show it and cast alike
+            check(materials.setdefault((texture.name, shape.casts_shadow), material) is material, f"{obj.name} does not share its texture's material")
             print(f"shape {obj.name}: plays {image.name} from frame {user.frame_start} for {user.frame_duration} frames")
         else:
             check(material.name.startswith(build_scene.NO_PICTURE_MATERIAL_NAME), f"{obj.name} has a picture it should not")
@@ -1977,6 +2345,669 @@ def check_synthetic_lights(shot, report):
     check(all(max(key[1:]) == 0 for key in shot.lights[1].keys), "the synthetic shot has no light that stays dark")
 
 
+# The format's table of a box's faces: (face, the picture's top edge, the picture's left edge),
+# each a local axis. Held apart from convert.BOX_FACES, which the checks read the import against.
+BOX_FACE_TABLE = [
+    ("+X", "+Z", "-Y"),
+    ("-X", "-Z", "-Y"),
+    ("+Y", "+X", "-Z"),
+    ("-Y", "+X", "+Z"),
+    ("+Z", "+Y", "-X"),
+    ("-Z", "+Y", "+X"),
+]
+
+
+def axis_vector(name):
+    sign = 1.0 if name[0] == "+" else -1.0
+    return Vector(tuple(sign if "XYZ"[axis] == name[1] else 0.0 for axis in range(3)))
+
+
+def box_face_point(sizes, face, u, v):
+    """The local point of a box's face that shows the picture at (u, v), v up from the bottom
+    row, by the format's table."""
+    normal, top, left = (axis_vector(name) for name in next(row for row in BOX_FACE_TABLE if row[0] == face))
+    half = Vector(sizes) * 0.5
+
+    def extent(axis):
+        return abs(axis.dot(half))
+
+    return normal * extent(normal) - left * ((u - 0.5) * 2.0 * extent(left)) + top * ((v - 0.5) * 2.0 * extent(top))
+
+
+def placed_by_hand(transform, local):
+    """Where a local point of a shape lands in Blender's world: through the shot's transform
+    in Mikan's world, then Mikan (x, y, z) to Blender (x, -z, y)."""
+    point = (*local, 1.0)
+    x, y, z = (sum(transform[row][column] * point[column] for column in range(4)) for row in range(3))
+    return Vector((x, -z, y))
+
+
+def check_seen_as_it_casts(obj, casts_shadow):
+    """A shape that casts a shadow is seen by every ray, and one that casts none by the camera alone."""
+    seen = [getattr(obj, name) for name in build_scene.SHAPE_HIDDEN_FROM_RAYS]
+    if casts_shadow:
+        check(obj.visible_camera and all(seen), f"{obj.name} casts a shadow and is hidden from some rays")
+    else:
+        check(obj.visible_camera and not any(seen), f"{obj.name} casts no shadow and is not seen by the camera alone")
+
+
+def check_picture_material(obj, material, shape, texture):
+    """A shape's picture material: an emission of its texture's movie, at strength 1, or by Is
+    Camera Ray for a shape that casts a shadow."""
+    emission, picture = material_picture(material)
+    check(picture is not None, f"{obj.name}: the material is not an emission fed by an image texture")
+    if picture is None:
+        return
+    check(Path(bpy.path.abspath(picture.image.filepath)).resolve() == texture.path, f"{obj.name} shows another movie")
+    check_movie_node(obj.name, picture, texture)
+    strength = emission.inputs["Strength"]
+    if shape.casts_shadow:
+        check(strength.links and strength.links[0].from_socket.name == "Is Camera Ray", f"{obj.name} casts a shadow and its emission is not for the camera alone")
+        check(material.cycles.emission_sampling == "NONE", f"{obj.name} casts a shadow and its material is sampled as a light")
+    else:
+        check(not strength.links and abs(strength.default_value - 1.0) < 1.0e-6, f"{obj.name}: the emission strength is not 1")
+
+
+def check_boxes(scene, shot, report):
+    """Each box is a mesh of six faces at its size, placed by its transform, each face
+    carrying the UVs that lay the whole picture on it as the format's table states."""
+    check(len(report.boxes) == len(shot.boxes), f"{scene.name}: expected {len(shot.boxes)} boxes, found {len(report.boxes)}")
+    textures = {texture.name: texture for texture in shot.textures}
+    worst_world = 0.0
+    for box, obj in zip(shot.boxes, report.boxes):
+        sizes = (box.size_x, box.size_y, box.size_z)
+        mesh = obj.data
+        check(obj.type == "MESH" and scene.objects.get(obj.name) is obj and obj.parent is None, f"{scene.name}: {obj.name} is not a mesh of the scene")
+        check(obj.name.startswith(box.name), f"the box '{box.name}' is named '{obj.name}'")
+        check(len(mesh.polygons) == 6 and len(mesh.vertices) == 24, f"{obj.name} is not six faces of their own corners")
+        check(not obj.is_shadow_catcher, f"{obj.name} is a shadow catcher")
+        check_seen_as_it_casts(obj, box.casts_shadow)
+        uv_layer = mesh.uv_layers.active
+        faces_found = set()
+        for polygon in mesh.polygons:
+            centre = sum((mesh.vertices[index].co for index in polygon.vertices), Vector()) / 4.0
+            face = next((row for row in BOX_FACE_TABLE if axis_vector(row[0]).dot(centre) > 1.0e-6), None)
+            check(face is not None, f"{obj.name} has a face off every axis")
+            if face is None:
+                continue
+            faces_found.add(face[0])
+            check(polygon.normal.dot(axis_vector(face[0])) > 0.999, f"{obj.name}: the {face[0]} face does not face out")
+            for loop_index in polygon.loop_indices:
+                position = mesh.vertices[mesh.loops[loop_index].vertex_index].co
+                uv = uv_layer.data[loop_index].uv
+                # The corner the format puts this UV at
+                expected = box_face_point(sizes, face[0], uv[0], uv[1])
+                at_a_corner = all(abs(c - round(c)) < 1.0e-6 and -0.5 < c < 1.5 for c in uv)
+                check(at_a_corner and (position - expected).length < 1.0e-6, f"{obj.name}: a corner of the {face[0]} face has the wrong UV")
+                world = obj.matrix_world @ position
+                worst_world = max(worst_world, (world - placed_by_hand(box.local_to_world, tuple(position))).length)
+        check(len(faces_found) == 6, f"{obj.name} has the faces {sorted(faces_found)}")
+
+        check(len(mesh.materials) == 1, f"{obj.name} has {len(mesh.materials)} materials")
+        material = mesh.materials[0]
+        texture = textures.get(box.texture) if box.texture is not None else None
+        if texture is not None and texture.path.is_file():
+            check_picture_material(obj, material, box, texture)
+        else:
+            check(material.name.startswith(build_scene.NO_PICTURE_MATERIAL_NAME), f"{obj.name} has a picture it should not")
+    print(f"boxes {scene.name}: {len(report.boxes)} boxes, worst corner {worst_world:.2e} m")
+    check(worst_world < 1.0e-5, f"{scene.name}: a box corner is {worst_world:.2e} m off")
+
+
+def check_models(scene, shot, report):
+    """Each model shape whose file the shot holds is imported under an empty that holds its
+    transform. It keeps its file's materials, or shows its picture on every mesh."""
+    built = [model for model in shot.models if model.mesh_path.is_file()]
+    check(len(report.models) == len(built), f"{scene.name}: expected {len(built)} models, found {len(report.models)}")
+    for model in shot.models:
+        if not model.mesh_path.is_file():
+            check(any(f"'{model.name}' is skipped" in w and "missing" in w for w in report.warnings), f"the model '{model.name}' has no file and no warning")
+    textures = {texture.name: texture for texture in shot.textures}
+    catchers = {obj for root in report.mesh_roots for obj in root.children_recursive}
+    for model, root in zip(built, report.models):
+        check(root.type == "EMPTY" and root.name.startswith(f"{model.name} Root"), f"the model '{model.name}' is placed by '{root.name}'")
+        expected = Matrix(convert.mesh_matrix_to_blender(model.local_to_world))
+        error = max(abs(a - b) for row_a, row_b in zip(root.matrix_world, expected) for a, b in zip(row_a, row_b))
+        check(error < 1.0e-5, f"{root.name} is {error:.2e} off the model's transform")
+        meshes = [obj for obj in root.children_recursive if obj.type == "MESH"]
+        check(meshes, f"{root.name} holds no mesh")
+        texture = textures.get(model.texture) if model.texture is not None else None
+        shows_picture = texture is not None and texture.path.is_file()
+        for obj in meshes:
+            check(obj not in catchers and not obj.is_shadow_catcher, f"{obj.name} is a shadow catcher")
+            check_seen_as_it_casts(obj, model.casts_shadow)
+            materials = [slot.material for slot in obj.material_slots]
+            if shows_picture:
+                check(len(materials) == 1, f"{obj.name} shows a picture through {len(materials)} materials")
+                for material in materials:
+                    check_picture_material(obj, material, model, texture)
+            else:
+                for material in materials:
+                    kept = material is not None and material_picture(material)[1] is None
+                    kept = kept and not material.name.startswith(build_scene.NO_PICTURE_MATERIAL_NAME)
+                    check(kept, f"{obj.name}: the model's own material was replaced by '{material.name if material else None}'")
+        print(f"model {root.name}: {len(meshes)} mesh(es), {'the picture ' + texture.name if shows_picture else 'its own materials'}")
+
+
+def check_stencils(scene, shot, report):
+    """Each quad or box stencil is a shadow catcher mesh of its size, placed by its transform,
+    and what the import does not apply of it is said."""
+    check(len(report.stencils) == len(shot.stencils), f"{scene.name}: expected {len(shot.stencils)} stencils, found {len(report.stencils)}")
+    worst_world = 0.0
+    for stencil, obj in zip(shot.stencils, report.stencils):
+        check(obj.type == "MESH" and scene.objects.get(obj.name) is obj and obj.parent is None, f"{scene.name}: {obj.name} is not a mesh of the scene")
+        check(obj.name.startswith(stencil.name), f"the stencil '{stencil.name}' is named '{obj.name}'")
+        check(obj.is_shadow_catcher and not obj.hide_render, f"{obj.name} is not a shadow catcher in the render")
+        check(obj.visible_camera and obj.visible_shadow and obj.visible_diffuse, f"{obj.name} is hidden from some rays")
+        check([m.name for m in obj.data.materials] == [build_scene.CATCHER_MATERIAL_NAME], f"{obj.name} does not have the catcher material alone")
+        # The corners, by hand: a unit shape of plus and minus a half, scaled by the size
+        signs = (-1, 1)
+        if stencil.kind == "quad":
+            width, height = stencil.size
+            corners = {(sx * width / 2.0, sy * height / 2.0, 0.0) for sx in signs for sy in signs}
+            check(len(obj.data.polygons) == 1, f"{obj.name} is not one quad")
+        else:
+            x, y, z = stencil.size
+            corners = {(sx * x / 2.0, sy * y / 2.0, sz * z / 2.0) for sx in signs for sy in signs for sz in signs}
+            check(len(obj.data.polygons) == 6, f"{obj.name} is not six faces")
+        found = {tuple(round(c, 6) for c in vertex.co) for vertex in obj.data.vertices}
+        check(found == {tuple(round(c, 6) for c in corner) for corner in corners}, f"{obj.name} does not have the corners of its size")
+        for vertex in obj.data.vertices:
+            world = obj.matrix_world @ vertex.co
+            worst_world = max(worst_world, (world - placed_by_hand(stencil.local_to_world, tuple(vertex.co))).length)
+        said = [info for info in report.infos if f"The stencil '{stencil.name}'" in info and "does not apply" in info]
+        culled = stencil.cull_mode != "none"
+        one_sided = stencil.kind == "quad" and not stencil.double_sided
+        check(len(said) == (1 if culled or one_sided else 0), f"{obj.name}: {len(said)} info line(s) say what the import does not apply")
+        if said:
+            named = (f"'{stencil.cull_mode}'" in said[0]) == culled and ("a single side" in said[0]) == one_sided
+            check(named, f"{obj.name}: the info line does not name what is not applied: {said[0]}")
+    for mesh in shot.meshes:
+        said = [info for info in report.infos if f"The mesh '{mesh.name}'" in info and f"'{mesh.cull_mode}'" in info]
+        check(len(said) == (1 if mesh.cull_mode != "none" else 0), f"the mesh '{mesh.name}' has the cull mode {mesh.cull_mode} and {len(said)} info line(s)")
+    print(f"stencils {scene.name}: {len(report.stencils)} stencils, worst corner {worst_world:.2e} m")
+    check(worst_world < 1.0e-5, f"{scene.name}: a stencil corner is {worst_world:.2e} m off")
+
+
+def plate_frame_on(numbers, scene_frame):
+    """The index of the plate frame in view on a scene frame: the latest one due by then."""
+    due = [index for index, number in enumerate(numbers) if number <= scene_frame]
+    # Two plate frames due on one scene frame leave the later one
+    return max(due, key=lambda index: (numbers[index], index)) if due else 0
+
+
+def pixel_grid_strength_by_hand(grid):
+    """One LED's lumens as Blender watts, over pi times the face's area in square meters."""
+    watts = grid.max_wattage * grid.lumens_per_watt / 683.0 * convert.LIGHT_STRENGTH_SCALE
+    return watts / (math.pi * grid.pixel_size_mm[0] / 1000.0 * grid.pixel_size_mm[1] / 1000.0)
+
+
+def pixel_grid_pixel_by_hand(grid, column, row):
+    """The format's place for a grid's pixel in the grid's own space, in meters: columns along
+    +X and rows along -Y, the grid centred on its origin."""
+    return Vector((
+        (column - (grid.columns - 1) / 2.0) * grid.pixel_separation_mm[0] / 1000.0,
+        -(row - (grid.rows - 1) / 2.0) * grid.pixel_separation_mm[1] / 1000.0,
+        0.0,
+    ))
+
+
+def pixel_grid_parts(obj):
+    """(tree, emission, image texture, mapping, strength node) of a pixel grid's material, by
+    what each is wired to."""
+    tree = obj.data.materials[0].node_tree
+    output = next(node for node in tree.nodes if node.type == "OUTPUT_MATERIAL")
+    emission = linked_node(output.inputs["Surface"])
+    picture = linked_node(emission.inputs["Color"])
+    mapping = linked_node(picture.inputs["Vector"])
+    front = linked_node(emission.inputs["Strength"])
+    return tree, emission, picture, mapping, front
+
+
+def pixel_grid_row_curve(tree, mapping):
+    """The fcurve that keys the v the Mapping node adds, or None when nothing keys it."""
+    action = tree.animation_data.action if tree.animation_data is not None else None
+    if action is None:
+        return None
+    return action.fcurve_ensure_for_datablock(tree, mapping.inputs["Location"].path_from_id("default_value"), index=1)
+
+
+def check_pixel_grids(scene, shot, report):
+    """Each pixel grid is one mesh of a face per pixel, in the image's order, each at the
+    place the format gives its pixel and at the pixel's size, reading its column of the
+    grid's image, and on every scene frame the row of the plate frame in view."""
+    check(len(report.pixel_grids) == len(shot.pixel_grids), f"{scene.name}: expected {len(shot.pixel_grids)} pixel grids, found {len(report.pixel_grids)}")
+    numbers = frame_numbers(shot, report.plate_rate)
+    worst_world = 0.0
+    for grid, obj in zip(shot.pixel_grids, report.pixel_grids):
+        columns, rows = grid.columns, grid.rows
+        count = columns * rows
+        mesh = obj.data
+        check(obj.type == "MESH" and scene.objects.get(obj.name) is obj and obj.parent is None, f"{scene.name}: {obj.name} is not a mesh of the scene")
+        check(obj.name.startswith(grid.name), f"the pixel grid '{grid.name}' is named '{obj.name}'")
+        check(any(c.name.startswith(build_scene.COLLECTION_NAME) for c in obj.users_collection), f"{obj.name} is not in the shot's collection")
+        check(len(mesh.polygons) == count and len(mesh.vertices) == 4 * count, f"{obj.name} is not one face per pixel")
+        check(not obj.is_shadow_catcher and not obj.hide_render, f"{obj.name} is a shadow catcher or hidden")
+        check(obj.visible_camera and obj.visible_diffuse and obj.visible_glossy and obj.visible_shadow, f"{obj.name} is hidden from some rays")
+        if len(mesh.polygons) != count:
+            continue
+
+        uv_layer = mesh.uv_layers.active
+        transform = grid.local_to_world
+        facing = Vector(convert.direction_to_blender(tuple(transform[row][2] for row in range(3)))).normalized()
+        size_x, size_y = grid.pixel_size_mm[0] / 1000.0, grid.pixel_size_mm[1] / 1000.0
+        for index, polygon in enumerate(mesh.polygons):
+            column, row = index % columns, index // columns
+            positions = [mesh.vertices[vertex].co for vertex in polygon.vertices]
+            found = sum(positions, Vector()) / 4.0
+            by_hand = placed_by_hand(transform, tuple(pixel_grid_pixel_by_hand(grid, column, row)))
+            worst_world = max(worst_world, (obj.matrix_world @ found - by_hand).length)
+            size = [max(p[axis] for p in positions) - min(p[axis] for p in positions) for axis in range(3)]
+            check(abs(size[0] - size_x) < 1.0e-6 and abs(size[1] - size_y) < 1.0e-6 and size[2] < 1.0e-9, f"{obj.name}: pixel {index} is {size[0]:.4f} by {size[1]:.4f} m")
+            normal = (obj.matrix_world.to_3x3() @ polygon.normal).normalized()
+            check((normal - facing).length < 1.0e-4, f"{obj.name}: pixel {index} does not face the grid's +Z")
+            u = (row * columns + column + 0.5) / count
+            for loop_index in polygon.loop_indices:
+                uv = uv_layer.data[loop_index].uv
+                check(abs(uv[0] - u) < 1.0e-6 and abs(uv[1]) < 1.0e-9, f"{obj.name}: pixel {index} reads the image at {tuple(uv)}, not at u {u:.5f}")
+
+        check(len(mesh.materials) == 1, f"{obj.name} has {len(mesh.materials)} materials")
+        tree, emission, picture, mapping, front = pixel_grid_parts(obj)
+        check(emission.type == "EMISSION" and picture.type == "TEX_IMAGE" and mapping.type == "MAPPING", f"{obj.name}: the material is not an emission of a mapped image")
+        image = picture.image
+        check(Path(bpy.path.abspath(image.filepath)).resolve() == grid.pixels_path, f"{obj.name} shows another image")
+        check(tuple(image.size) == (count, grid.image_rows), f"{obj.name}: the image is {tuple(image.size)}, not {(count, grid.image_rows)}")
+        check(image.colorspace_settings.name == build_scene.PIXEL_GRID_COLORSPACE, f"{obj.name}: the image is read as {image.colorspace_settings.name}")
+        check(picture.interpolation == "Closest" and picture.extension in ("EXTEND", "CLIP"), f"{obj.name}: the image is read with {picture.interpolation} and {picture.extension}, so a neighbour can bleed in")
+        from_uv = linked_node(mapping.inputs["Vector"]).type == "TEX_COORD" and mapping.inputs["Vector"].links[0].from_socket.name == "UV"
+        check(mapping.vector_type == "POINT" and from_uv, f"{obj.name}: the image is not read through the UVs")
+        plain = tuple(mapping.inputs["Scale"].default_value) == (1.0, 1.0, 1.0) and tuple(mapping.inputs["Rotation"].default_value) == (0.0, 0.0, 0.0)
+        check(plain, f"{obj.name}: the mapping scales or turns")
+        strength = pixel_grid_strength_by_hand(grid)
+        by_side = front.type == "MATH" and front.operation == "MULTIPLY_ADD" and front.inputs[0].links and front.inputs[0].links[0].from_socket.name == "Backfacing"
+        check(by_side, f"{obj.name}: the strength does not follow the face's side")
+        if by_side:
+            check(abs(front.inputs[2].default_value - strength) <= 1.0e-5 * strength and abs(front.inputs[1].default_value + strength) <= 1.0e-5 * strength, f"{obj.name}: the strength is {front.inputs[2].default_value}, not {strength}")
+
+        # The row, on every frame of the scene, and held between two frames
+        curve = pixel_grid_row_curve(tree, mapping)
+        check(curve is not None and len(curve.keyframe_points) == scene.frame_end, f"{obj.name}: the row is not keyed on every scene frame")
+        if curve is None:
+            continue
+        past = set()
+        for number in range(scene.frame_start, scene.frame_end + 1):
+            plate_frame = plate_frame_on(numbers, number)
+            if plate_frame >= grid.image_rows:
+                past.add(plate_frame)
+            row = min(plate_frame, grid.image_rows - 1)
+            expected = 1.0 - (row + 0.5) / grid.image_rows
+            check(abs(curve.evaluate(number) - expected) < 1.0e-6, f"{obj.name} frame {number}: the row's v is {curve.evaluate(number):.6f}, not {expected:.6f} of plate frame {plate_frame}")
+            check(abs(curve.evaluate(number + 0.5) - expected) < 1.0e-6, f"{obj.name} frame {number}: the row eases toward the next")
+        location = mapping.inputs["Location"].default_value
+        check(abs(location[0]) < 1.0e-9 and abs(location[2]) < 1.0e-9, f"{obj.name}: the mapping moves u")
+        said = [w for w in report.warnings if f"The pixel grid '{grid.name}' has no image row" in w]
+        check(len(said) == (1 if past else 0) and (not past or f"{len(past)} plate frame(s)" in said[0]), f"{obj.name}: {len(past)} plate frame(s) have no row, and {len(said)} warning(s) say so")
+        check(any(f"The pixel grid '{grid.name}' is a panel of {columns} by {rows}" in info for info in report.infos), f"{obj.name}: no info line names the panel")
+        print(f"pixel grid {obj.name}: {columns} by {rows} pixels, image {tuple(image.size)}, strength {strength:.2f} at full white, {len(curve.keyframe_points)} row keys")
+    print(f"pixel grids {scene.name}: {len(report.pixel_grids)} panels, worst pixel centre {worst_world:.2e} m")
+    check(worst_world < 1.0e-5, f"{scene.name}: a pixel is {worst_world:.2e} m off its place")
+
+
+def check_synthetic_content(shot, report):
+    """The synthetic shot's content is the cases the checks are meant to see."""
+
+    def names(objects):
+        return [obj.name.split(" (")[0] for obj in objects]
+
+    check(names(report.boxes) == [name for name, *_ in synthetic_shot.BOXES], "the synthetic boxes are not all made, in order")
+    check(names(report.models) == ["SHP_Statue Root", "SHP_Billboard Root"], f"the synthetic models made are {names(report.models)}")
+    check(names(report.stencils) == ["STN_Window", "STN_Door", "STN_Desk", "STN_Shelf"], f"the synthetic stencils made are {names(report.stencils)}")
+    check(names(report.pixel_grids) == ["GRID_Panel", "GRID_Strip"], f"the synthetic pixel grids made are {names(report.pixel_grids)}")
+    expected_warnings = (
+        "'SHP_Relic' is skipped",
+        "'SHP_Idol' is skipped",
+        "'STN_Pipe' is skipped",
+        "'GRID_Lost' is skipped",
+        "'GRID_Wrong' is skipped",
+        "'GRID_Strip' has an image of",
+        "'GRID_Strip' has no image row",
+    )
+    for text in expected_warnings:
+        check(any(text in w for w in report.warnings), f"no warning says: {text}")
+    check(not any("no meshes or stencils" in w for w in report.warnings), "a shot with a mesh and stencils is said to have neither")
+
+    # The model's vertices, by hand: the file's, through the shot's transform
+    for model, root in zip(shot.models, report.models):
+        obj = next(child for child in root.children_recursive if child.type == "MESH")
+        expected = [placed_by_hand(model.local_to_world, vertex) for vertex in synthetic_shot.MODEL_VERTICES]
+        found = [obj.matrix_world @ vertex.co for vertex in obj.data.vertices]
+        worst = max(min((point - other).length for other in found) for point in expected)
+        check(len(found) == len(expected) and worst < 1.0e-5, f"{obj.name}: a vertex of the model is {worst:.2e} m off")
+        # The picture's top row, glTF v = 0, is at the card's top, where Blender's v is 1
+        uv_layer = obj.data.uv_layers.active
+        for loop in obj.data.loops:
+            world = obj.matrix_world @ obj.data.vertices[loop.vertex_index].co
+            at_the_top = (world - placed_by_hand(model.local_to_world, (0.0, 0.3, -0.02))).length < 0.15
+            check((uv_layer.data[loop.index].uv[1] > 0.5) == at_the_top, f"{obj.name}: the model's UVs are not the file's")
+    statue = next(child for child in report.models[0].children_recursive if child.type == "MESH")
+    check(statue.data.materials[0].name.split(" (")[0] == f"SHP_Statue {synthetic_shot.MODEL_MATERIAL[0]}", f"the model without a picture has the material '{statue.data.materials[0].name}'")
+    crate, carton = report.boxes[0], report.boxes[1]
+    check(crate.data.materials[0] is not carton.data.materials[0], "a box that casts a shadow shares the material of one that casts none")
+    billboard = next(child for child in report.models[1].children_recursive if child.type == "MESH")
+    check(billboard.data.materials[0] is crate.data.materials[0], "a model and a box that show one texture and cast shadows do not share its material")
+
+
+def content_check_scene(name):
+    """A scene of its own for the content renders: a transparent film, no world, and an
+    orthographic camera. The caller shows it in the window, so a render follows its frame."""
+    scene = bpy.data.scenes.new(name)
+    render = scene.render
+    render.engine = "CYCLES"
+    render.film_transparent = True
+    render.use_compositing = False
+    render.resolution_x, render.resolution_y, render.resolution_percentage = 160, 120, 100
+    scene.cycles.samples = 16
+    scene.cycles.use_denoising = False
+    scene.view_settings.view_transform = "Standard"
+    render.image_settings.file_format = "OPEN_EXR"
+    scene.world = None
+    collection = bpy.data.collections.new(name)
+    scene.collection.children.link(collection)
+    camera_data = bpy.data.cameras.new(name)
+    camera_data.type = "ORTHO"
+    camera = bpy.data.objects.new(f"{name} camera", camera_data)
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    return scene, collection, camera
+
+
+def looking_at(place, normal, up, distance=2.0):
+    """A camera's world matrix that looks at a shape's origin against a local direction, from
+    that far along it. place is the shape's own world matrix."""
+    back = Vector(normal).normalized()
+    up = Vector(up).normalized()
+    right = up.cross(back)
+    local = Matrix((
+        (right.x, up.x, back.x, back.x * distance),
+        (right.y, up.y, back.y, back.y * distance),
+        (right.z, up.z, back.z, back.z * distance),
+        (0.0, 0.0, 0.0, 1.0),
+    ))
+    return place @ local
+
+
+def pixel_at(scene, camera, pixels, width, height, world, radius=1):
+    """The mean rgba of the pixels around where the camera sees a world point."""
+    view = world_to_camera_view(scene, camera, world)
+    column, row = int(view.x * width), int(view.y * height)
+    total = [0.0, 0.0, 0.0, 0.0]
+    count = (2 * radius + 1) ** 2
+    for y in range(row - radius, row + radius + 1):
+        for x in range(column - radius, column + radius + 1):
+            offset = 4 * (y * width + x)
+            for channel in range(4):
+                total[channel] += pixels[offset + channel] / count
+    return total
+
+
+def flat_material(name, node_type, socket, color):
+    """A material of one shader node of one colour."""
+    material = bpy.data.materials.new(name)
+    nodes = material.node_tree.nodes
+    nodes.clear()
+    shader = nodes.new(node_type)
+    shader.inputs["Color"].default_value = (*color, 1.0)
+    output = nodes.new("ShaderNodeOutputMaterial")
+    material.node_tree.links.new(shader.outputs[socket], output.inputs["Surface"])
+    return material
+
+
+def square_object(scene, name, half, material):
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([(-half, -half, 0.0), (half, -half, 0.0), (half, half, 0.0), (-half, half, 0.0)], [], [(0, 1, 2, 3)])
+    mesh.materials.append(material)
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    return obj
+
+
+def check_box_render(shot, work_dir):
+    """Renders two boxes from outside three faces each and reads the picture back: its top
+    where the format's table puts it, its left band at the table's left, and the movie's
+    second frame on the scene's second."""
+    scene, collection, camera = content_check_scene("box check")
+    window = bpy.context.window
+    shown = window.scene
+    window.scene = scene
+    try:
+        report = build_scene.ImportReport()
+        build_scene.add_boxes(collection, dataclasses.replace(shot, boxes=shot.boxes[:2]), 0, report)
+        # (image u, image v up from the bottom): in the top half, in the bottom half, in the left band
+        probes = [(0.65, 0.8), (0.65, 0.2), (0.1, 0.5)]
+        # One that casts a shadow, whose emission is for the camera alone, and one that casts none
+        cases = [(shot.boxes[0], report.boxes[0], ("+X", "+Y", "-Z")), (shot.boxes[1], report.boxes[1], ("-X", "-Y", "+Z"))]
+        for box, obj, faces in cases:
+            sizes = (box.size_x, box.size_y, box.size_z)
+            camera.data.ortho_scale = 2.2 * max(sizes)
+            for other in report.boxes:
+                other.hide_render = other is not obj
+            for face in faces:
+                # The camera's up is not the picture's, so which way up the picture is comes
+                # from where its points land and not from the camera's roll
+                normal = axis_vector(face)
+                up = Vector((0.3, 1.0, 0.2)) if abs(normal.y) < 0.5 else Vector((0.2, 0.3, 1.0))
+                up = (up - normal * up.dot(normal)).normalized()
+                camera.matrix_world = looking_at(obj.matrix_world, normal, up)
+                for frame_index in (0, 1):
+                    scene.frame_set(build_scene.PLATE_FIRST_FRAME + frame_index)
+                    bpy.context.view_layer.update()
+                    width, height, pixels = render_pixels(scene, Path(work_dir) / "box.exr")
+                    for u, v in probes:
+                        world = obj.matrix_world @ box_face_point(sizes, face, u, v)
+                        rgba = pixel_at(scene, camera, pixels, width, height, world)
+                        expected = texture_color(frame_index, u, v)
+                        print(f"box render {box.name} face {face} frame {frame_index + 1} at uv ({u}, {v}): rgba {tuple(round(c, 3) for c in rgba)}, expected {expected}")
+                        check(rgba[3] > 0.98, f"box render: the {face} face of {box.name} is not opaque at uv ({u}, {v})")
+                        check(max(abs(a - b) for a, b in zip(rgba[:3], expected)) < 0.15, f"box render, frame {frame_index + 1}: the {face} face of {box.name} shows {tuple(round(c, 3) for c in rgba[:3])} at uv ({u}, {v}), not {expected}")
+    finally:
+        window.scene = shown
+        bpy.data.scenes.remove(scene)
+
+
+STENCIL_CARD_COLOR = (0.2, 0.6, 0.9)
+
+
+def check_stencil_render(shot, work_dir):
+    """Renders a bright card behind a stencil of each kind, under a transparent film: the card
+    shows beside the stencil, and nothing shows where the stencil stands before it."""
+    scene, collection, camera = content_check_scene("stencil check")
+    window = bpy.context.window
+    shown = window.scene
+    window.scene = scene
+    try:
+        report = build_scene.ImportReport()
+        build_scene.add_stencils(collection, shot, report)
+        card = square_object(scene, "stencil check card", 2.0, flat_material("stencil check card", "ShaderNodeEmission", "Emission", STENCIL_CARD_COLOR))
+        camera.data.ortho_scale = 2.4
+
+        def shoot(stencil, place, label, hides, probes):
+            bpy.context.view_layer.update()
+            width, height, pixels = render_pixels(scene, Path(work_dir) / "stencil.exr")
+            for x, y, covered in probes:
+                rgba = pixel_at(scene, camera, pixels, width, height, place @ Vector((x, y, 0.0)))
+                hidden = covered and hides
+                print(f"stencil render {stencil.name}, {label}, at ({x:.2f}, {y:.2f}): rgba {tuple(round(c, 3) for c in rgba)}, expected {'nothing' if hidden else 'the card'}")
+                if hidden:
+                    check(rgba[3] < 0.02, f"stencil render, {label}: the card shows through {stencil.name} at ({x:.2f}, {y:.2f}), alpha {rgba[3]:.3f}")
+                else:
+                    shows = rgba[3] > 0.98 and max(abs(a - b) for a, b in zip(rgba[:3], STENCIL_CARD_COLOR)) < 0.02
+                    check(shows, f"stencil render, {label}: the card does not show beside {stencil.name} at ({x:.2f}, {y:.2f})")
+
+        for kind in ("quad", "box"):
+            stencil, obj = next((s, o) for s, o in zip(shot.stencils, report.stencils) if s.kind == kind)
+            for other in report.stencils:
+                other.hide_render = other is not obj
+            place = obj.matrix_world.copy()
+            half_x, half_y = stencil.size[0] / 2.0, stencil.size[1] / 2.0
+            # (local x, local y, whether the stencil stands before the card there)
+            probes = [
+                (0.0, 0.0, True),
+                (0.7 * half_x, -0.7 * half_y, True),
+                (-0.8 * half_x, 0.8 * half_y, True),
+                (half_x + 0.15, 0.0, False),
+                (0.0, -half_y - 0.15, False),
+            ]
+            # The card stands a meter behind the stencil, and the camera looks down the stencil's -Z
+            card.matrix_world = place @ Matrix.Translation((0.0, 0.0, -1.0))
+            camera.matrix_world = looking_at(place, (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))
+            shoot(stencil, place, "from in front", True, probes)
+            # From behind too: neither the cull mode nor a quad's single side is applied
+            card.matrix_world = place @ Matrix.Translation((0.0, 0.0, 1.0)) @ Matrix.Rotation(math.pi, 4, "Y")
+            camera.matrix_world = looking_at(place, (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
+            shoot(stencil, place, "from behind", True, probes)
+            obj.hide_render = True
+            shoot(stencil, place, "with the stencil hidden", False, probes)
+    finally:
+        window.scene = shown
+        bpy.data.scenes.remove(scene)
+
+
+def check_pixel_grid_render(shot, report, work_dir):
+    """Renders the first synthetic grid from in front on two frames and reads every pixel
+    back: the colour its image holds for that pixel on that plate frame, at the strength of
+    one LED over the face. Then holds what one white pixel gives a white wall a meter away."""
+    grid = shot.pixel_grids[0]
+    check(grid.columns != grid.rows and grid.pixel_size_mm[0] != grid.pixel_size_mm[1], "the synthetic grid is square, so a transposed read would pass")
+    scene, collection, camera = content_check_scene("pixel grid check")
+    window = bpy.context.window
+    shown = window.scene
+    window.scene = scene
+    try:
+        built = build_scene.ImportReport()
+        build_scene.add_pixel_grids(collection, dataclasses.replace(shot, pixel_grids=[grid]), report.plate_rate, built)
+        obj = built.pixel_grids[0]
+        place = obj.matrix_world.copy()
+        camera.data.ortho_scale = 0.24
+        camera.matrix_world = looking_at(place, (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))
+        strength = pixel_grid_strength_by_hand(grid)
+        numbers = frame_numbers(shot, report.plate_rate)
+        worst = 0.0
+        for frame_index in (0, 3):
+            scene.frame_set(numbers[frame_index])
+            bpy.context.view_layer.update()
+            width, height, pixels = render_pixels(scene, Path(work_dir) / "grid.exr")
+            for row in range(grid.rows):
+                for column in range(grid.columns):
+                    rgba = pixel_at(scene, camera, pixels, width, height, place @ pixel_grid_pixel_by_hand(grid, column, row))
+                    colour = [channel / strength for channel in rgba[:3]]
+                    expected = [byte / 255.0 for byte in synthetic_shot.pixel_grid_bytes(column, row, frame_index)]
+                    error = max(abs(a - b) for a, b in zip(colour, expected))
+                    worst = max(worst, error)
+                    check(rgba[3] > 0.99 and error < 0.004, f"grid render, plate frame {frame_index}: pixel ({column}, {row}) shows {tuple(round(c, 4) for c in colour)} of full strength, not {tuple(round(c, 4) for c in expected)}")
+            corner = pixel_at(scene, camera, pixels, width, height, place @ pixel_grid_pixel_by_hand(grid, 0, 0))
+            print(f"grid render, plate frame {frame_index} on scene frame {numbers[frame_index]}: pixel (0, 0) is {tuple(round(c / strength, 4) for c in corner[:3])} of full strength")
+            # Between two rows of pixels the panel is open
+            between = pixel_grid_pixel_by_hand(grid, 0, 0) - Vector((0.0, grid.pixel_separation_mm[1] / 2000.0, 0.0))
+            gap = pixel_at(scene, camera, pixels, width, height, place @ between, radius=0)
+            check(gap[3] < 0.01, f"grid render: something shows between two pixels, alpha {gap[3]:.3f}")
+        print(f"grid render: {2 * grid.columns * grid.rows} pixel reads, worst error {worst:.5f} of full strength")
+
+        # From behind the faces are black
+        camera.matrix_world = looking_at(place, (0.0, 0.0, -1.0), (0.0, 1.0, 0.0))
+        bpy.context.view_layer.update()
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "grid.exr")
+        back = pixel_at(scene, camera, pixels, width, height, place @ pixel_grid_pixel_by_hand(grid, 1, 1))
+        print(f"grid render, from behind: rgba {tuple(round(c, 4) for c in back)}")
+        check(back[3] > 0.99 and max(back[:3]) < 1.0e-3, "grid render: a pixel gives light from behind")
+        obj.hide_render = True
+
+        # One white pixel of 30 mm, and a white wall a meter along its normal. A face of
+        # radiance S and area A lights the wall with S A / d^2, of which a white diffuse wall
+        # returns 1 / pi.
+        folder = Path(work_dir) / "white grid"
+        synthetic_shot.write_png(folder / "white.png", 1, 1, lambda x, y: (255, 255, 255))
+        white = dataclasses.replace(
+            grid,
+            name="white pixel check",
+            columns=1,
+            rows=1,
+            pixel_size_mm=(30.0, 30.0, 10.0),
+            pixels_path=folder / "white.png",
+            image_rows=1,
+        )
+        build_scene.add_pixel_grids(collection, dataclasses.replace(shot, pixel_grids=[white]), report.plate_rate, built)
+        pixel = built.pixel_grids[1]
+        pixel.visible_camera = False
+        pixel_place = pixel.matrix_world.copy()
+        wall = square_object(scene, "pixel grid check wall", 0.5, flat_material("pixel grid check wall", "ShaderNodeBsdfDiffuse", "BSDF", (1.0, 1.0, 1.0)))
+        # The wall faces the pixel from a meter along the pixel's +Z, and the camera looks at it from the pixel's side
+        wall_place = pixel_place @ Matrix.Translation((0.0, 0.0, 1.0)) @ Matrix.Rotation(math.pi, 4, "Y")
+        wall.matrix_world = wall_place
+        camera.matrix_world = looking_at(wall_place, (0.0, 0.0, 1.0), (0.0, 1.0, 0.0), distance=0.5)
+        camera.data.ortho_scale = 0.8
+        scene.cycles.samples = 256
+        scene.frame_set(1)
+        bpy.context.view_layer.update()
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "grid.exr")
+        lit = pixel_at(scene, camera, pixels, width, height, wall_place.translation, radius=2)
+        white_strength = pixel_grid_strength_by_hand(white)
+        expected = white_strength * 0.03 * 0.03 / math.pi
+        print(f"grid light: a white wall 1 m before one white pixel reads {lit[0]:.5f}, expected {expected:.5f} from strength {white_strength:.2f}")
+        check(abs(lit[0] - expected) < 0.05 * expected and abs(lit[1] - lit[0]) < 0.02 * expected, f"grid light: the wall reads {lit[0]:.5f}, not {expected:.5f}")
+        # Behind the pixel nothing is lit
+        wall_place = pixel_place @ Matrix.Translation((0.0, 0.0, -1.0))
+        wall.matrix_world = wall_place
+        camera.matrix_world = looking_at(wall_place, (0.0, 0.0, 1.0), (0.0, 1.0, 0.0), distance=0.5)
+        bpy.context.view_layer.update()
+        width, height, pixels = render_pixels(scene, Path(work_dir) / "grid.exr")
+        dark = pixel_at(scene, camera, pixels, width, height, wall_place.translation, radius=2)
+        print(f"grid light: a white wall 1 m behind it reads {dark[0]:.5f}")
+        check(dark[3] > 0.99 and max(dark[:3]) < 0.01 * expected, f"grid light: a wall behind the pixel reads {dark[0]:.5f}")
+    finally:
+        window.scene = shown
+        bpy.data.scenes.remove(scene)
+
+
+def check_pixel_grid_rows_follow_the_camera(scene, shot):
+    """On a take whose plate holds a frame, the grid reads a plate frame's row on the scene
+    frames the camera is keyed with that plate frame, not on the plate frame's own number."""
+    rate = scene.render.fps / scene.render.fps_base
+    period = 1.0e6 / rate
+    # The plate holds its second frame for two frames more
+    frames = [
+        dataclasses.replace(frame, time_us=frame.time_us + (round(2 * period) if index >= 2 else 0))
+        for index, frame in enumerate(shot.frames)
+    ]
+    grid = dataclasses.replace(shot.pixel_grids[0], name="held plate grid check")
+    held_shot = dataclasses.replace(shot, frames=frames, pixel_grids=[grid])
+    numbers = frame_numbers(held_shot, rate)
+    check(numbers[2] == 5 and numbers[3] == 6, f"the held plate's frames are {numbers}, so the check cannot tell the two rules apart")
+
+    collection = bpy.data.collections.new("held plate grid check")
+    scene.collection.children.link(collection)
+    report = build_scene.ImportReport()
+    build_scene.add_pixel_grids(collection, held_shot, rate, report)
+    obj = report.pixel_grids[0]
+    tree, _, picture, mapping, _ = pixel_grid_parts(obj)
+    curve = pixel_grid_row_curve(tree, mapping)
+    # (scene frame, the plate frame whose row is read). Frames 3 and 4 show the held plate frame.
+    cases = [(1, 0), (2, 1), (3, 1), (4, 1), (numbers[2], 2), (numbers[3], 3), (numbers[-1], len(frames) - 1)]
+    rows = []
+    for number, plate_frame in cases:
+        row = (1.0 - curve.evaluate(number)) * grid.image_rows - 0.5
+        rows.append(round(row, 3))
+        check(abs(row - plate_frame) < 1.0e-4, f"held plate, frame {number}: the grid reads image row {row:.3f}, not plate frame {plate_frame}'s")
+    print(f"grid rows on a held plate: plate frames on {numbers}, rows read on frames {[n for n, _ in cases]} are {rows}")
+
+    mesh, material, image, action = obj.data, obj.data.materials[0], picture.image, tree.animation_data.action
+    bpy.data.objects.remove(obj)
+    bpy.data.meshes.remove(mesh)
+    bpy.data.materials.remove(material)
+    bpy.data.images.remove(image)
+    bpy.data.actions.remove(action)
+    bpy.data.collections.remove(collection)
+
+
 def toon_check_scene(name, film_transparent):
     """A scene of its own for a toon material render, with a white world whose strength the caller sets."""
     scene = bpy.data.scenes.new(name)
@@ -2446,9 +3477,317 @@ def check_real_avatar_shading(shots, reports):
         check_avatar_shading_as_imported(with_avatars[0][0])
 
 
+def compositor_node(group, label):
+    return next((node for node in group.nodes if node.label == label), None)
+
+
+def check_matte(scene, shot, report):
+    """What an import with a matte sets up: the meshes in a collection of their own, a second
+    view layer that has them indirect only, and the label images read on each scene frame at
+    the plate frame in view. An import without one has the first view layer alone."""
+    if report.mesh_collection is not None:
+        expected = {obj for root in report.mesh_roots for obj in [root, *root.children_recursive]}
+        check(set(report.mesh_collection.all_objects) == expected, f"{scene.name}: the meshes' collection holds other objects than the meshes")
+        check(not any(obj in expected for obj in report.stencils), f"{scene.name}: a stencil is among the occlusion meshes")
+    if report.matte_layer is None:
+        check(len(scene.view_layers) == 1, f"{scene.name}: there is a second view layer with no matte applied")
+        return
+
+    matte = shot.matte
+    check(len(scene.view_layers) == 2 and scene.view_layers[1] == report.matte_layer, f"{scene.name}: the matte's view layer is not the scene's second")
+    for layer in scene.view_layers:
+        entry = build_scene._layer_collection(layer.layer_collection, report.mesh_collection)
+        check(entry is not None and entry.indirect_only == (layer == report.matte_layer), f"{scene.name}: the meshes are indirect only in the wrong view layer, '{layer.name}'")
+        check(not entry.exclude and not entry.holdout, f"{scene.name}: the meshes are excluded or held out in '{layer.name}'")
+        check(layer.cycles.use_pass_shadow_catcher and layer.use_pass_z, f"{scene.name}: '{layer.name}' lacks a pass the matte reads")
+    check(scene.view_layers[0].use_pass_object_index, f"{scene.name}: the first view layer has no Object Index pass")
+    meshes = [obj for obj in report.mesh_collection.all_objects if obj.type == "MESH"]
+    check(meshes and all(obj.pass_index == compositor.MESH_PASS_INDEX for obj in meshes), f"{scene.name}: a mesh lacks the matte's object index")
+    others = [obj for obj in scene.objects if obj not in meshes and obj.pass_index == compositor.MESH_PASS_INDEX]
+    check(not others, f"{scene.name}: {[obj.name for obj in others]} have the occlusion meshes' object index")
+
+    group = scene.compositing_node_group
+    labels = compositor_node(group, "Matte Labels")
+    check(labels is not None and labels.image is not None, f"{scene.name}: the composite has no label images")
+    if labels is None or labels.image is None:
+        return
+    image = labels.image
+    check(image.source == "SEQUENCE", f"{scene.name}: the labels are not an image sequence")
+    check(image.colorspace_settings.name == "Non-Color", f"{scene.name}: the labels are read as a colour")
+    check(Path(bpy.path.abspath(image.filepath)).resolve() == matte.image_path(0), f"{scene.name}: the labels start on {image.filepath}")
+    sized = compositor_node(group, "Labels At Render Size")
+    check(sized.inputs["Interpolation"].default_value == "Nearest", f"{scene.name}: the labels are filtered when scaled")
+    nearest = compositor_node(group, "Nearest Mesh Depth In Band")
+    check(-nearest.inputs["Size"].default_value >= matte.band_px, f"{scene.name}: the mesh depth is looked for in less than the band")
+
+    # The file a frame reads is frame - frame_start + 1 + frame_offset, the frame held inside
+    # the duration first: the plate frame in view, held frames included
+    plate_frames = plate_frames_by_frame(shot, report.plate_rate)
+    check(labels.frame_start == 1 and labels.frame_duration == len(plate_frames) and not labels.use_cyclic, f"{scene.name}: the labels' frame range is not the scene's")
+    curve = group.animation_data.action.fcurve_ensure_for_datablock(group, labels.path_from_id("frame_offset"))
+    wrong = [
+        number
+        for number, plate_frame in enumerate(plate_frames, start=1)
+        if round(curve.evaluate(number)) + number != min(plate_frame, matte.frame_count - 1)
+    ]
+    check(not wrong, f"{scene.name}: the labels of scene frames {wrong[:5]} are not those of the plate frame in view")
+    check(
+        all(point.interpolation == "CONSTANT" for point in curve.keyframe_points),
+        f"{scene.name}: the labels' frame eases between two keys",
+    )
+    last = len(plate_frames)
+    check(round(curve.evaluate(last + 10)) + last == min(plate_frames[-1], matte.frame_count - 1), f"{scene.name}: a frame past the last reads another image than the last frame's")
+    held = sum(1 for a, b in zip(plate_frames, plate_frames[1:]) if a == b)
+    print(f"matte of {scene.name}: {matte.frame_count} label images of {matte.width} by {matte.height}, band {matte.band_px} px, {len(plate_frames)} scene frames of which {held} hold the plate frame before")
+
+
+MATTE_PLATE_COLOR = (0.2, 0.6, 0.3)
+MATTE_BEHIND_COLOR = (1.0, 0.0, 1.0)
+MATTE_FRONT_COLOR = (1.0, 1.0, 0.0)
+# Of the render's resolution, so a label pixel is five render pixels
+MATTE_CHECK_PERCENTAGE = 25
+MATTE_COLOR_TOLERANCE = 0.02
+
+
+def matte_check_scene(shot, label, with_matte, front_frame, shade_frame):
+    """A scene of the matte shot with what the check renders in it: a wide card under the
+    table, which the table mesh hides, a small card half way from the camera to one frame's
+    added rectangle, and a sun with a shade over another's removed rectangle, hidden for now.
+    The cards are seen by the camera alone, so they light and shade nothing."""
+    scene = bpy.data.scenes.new(label)
+    report = build_scene.build_scene(bpy.context, shot, scene=scene, label=label, with_matte=with_matte)
+    render = scene.render
+    render.resolution_percentage = MATTE_CHECK_PERCENTAGE
+    render.image_settings.file_format = "OPEN_EXR"
+    scene.cycles.samples = 4
+    scene.cycles.use_denoising = False
+
+    def card(name, half, color):
+        obj = square_object(scene, f"{label} {name}", half, flat_material(f"{label} {name}", "ShaderNodeEmission", "Emission", color))
+        for attribute in build_scene.SHAPE_HIDDEN_FROM_RAYS:
+            setattr(obj, attribute, False)
+        return obj
+
+    behind = card("behind", 4.0, MATTE_BEHIND_COLOR)
+    behind.location = convert.point_to_blender(synthetic_shot.mesh_point_to_world((0.0, -0.5, 0.0)))
+
+    record = shot.frames[front_frame]
+    eye = Vector(convert.point_to_blender([row[3] for row in record.camera_to_world[:3]]))
+    added = Vector(convert.point_to_blender(synthetic_shot.mesh_point_to_world(synthetic_shot.matte_added_point(front_frame))))
+    front = card("front", 0.012, MATTE_FRONT_COLOR)
+    facing = Matrix(convert.camera_matrix_to_blender(record.camera_to_world)).to_3x3().to_4x4()
+    front.matrix_world = Matrix.Translation((eye + added) / 2.0) @ facing
+
+    removed = Vector(convert.point_to_blender(synthetic_shot.mesh_point_to_world(synthetic_shot.matte_removed_point(shade_frame))))
+    shade = square_object(scene, f"{label} shade", 0.3, flat_material(f"{label} shade", "ShaderNodeBsdfDiffuse", "BSDF", (0.0, 0.0, 0.0)))
+    shade.location = removed + Vector((0.0, 0.0, 0.3))
+    shade.visible_camera = False
+    sun = bpy.data.objects.new(f"{label} sun", bpy.data.lights.new(f"{label} sun", "SUN"))
+    sun.data.energy = 5.0
+    scene.collection.objects.link(sun)
+    for obj in (shade, sun):
+        obj.hide_render = True
+    return scene, report, types.SimpleNamespace(behind=behind, front=front, shade=shade, sun=sun)
+
+
+def check_matte_composite(work_dir):
+    """Renders the synthetic matte shot's composite with the matte and without, on two frames
+    whose rectangles differ, and reads the pixels.
+
+    Inside a removed rectangle the card under the table shows though the mesh covers it.
+    Inside an added rectangle the plate shows though the card is there, and a card before the
+    mesh stays. Everywhere else the composite is the one without the matte. Under a shade, the
+    mesh's shadow is on the plate beside a removed rectangle and not inside it.
+    """
+    rate = 1.0e6 / synthetic_shot.FRAME_PERIOD_US
+    folder = synthetic_shot.write_synthetic_shot(Path(work_dir) / "matte shot", with_avatars=False, with_audio=False, with_matte=True)
+    make_texture_movie(folder / "plate.mp4", synthetic_shot.FRAME_COUNT, rate, color_at=lambda index, u, v: MATTE_PLATE_COLOR)
+    shot = load_shot(folder)
+    check(shot.matte is not None, f"the synthetic matte was not loaded: {shot.warnings}")
+    if shot.matte is None:
+        return
+
+    def rectangles_apart(first, second):
+        return first[2] <= second[0] or second[2] <= first[0] or first[3] <= second[1] or second[3] <= first[1]
+
+    plate_a, plate_b = 0, 3
+    rectangles = {plate: synthetic_shot.matte_rectangles(plate) for plate in (plate_a, plate_b)}
+    check(
+        all(rectangles_apart(one, other) for one in rectangles[plate_a] for other in rectangles[plate_b]),
+        "the two frames' matte rectangles overlap, so the check cannot tell the frames apart",
+    )
+
+    window = bpy.context.window
+    shown = window.scene
+    scenes = {}
+    try:
+        for name, with_matte in (("matte", True), ("plain", False)):
+            scenes[name] = matte_check_scene(shot, f"{name} check", with_matte, plate_a, plate_a)
+        matte_scene, matte_report, _ = scenes["matte"]
+        plain_scene, plain_report, _ = scenes["plain"]
+        check_matte(matte_scene, shot, matte_report)
+        check_matte(plain_scene, shot, plain_report)
+        check(matte_report.matte_layer is not None, "the import with the matte made no view layer for it")
+        check(any("leaves out" in info for info in plain_report.infos), "the import without the matte does not say it left one out")
+        check(compositor_node(plain_scene.compositing_node_group, "Matte Labels") is None, "the import without the matte reads the labels")
+
+        plate_frames = plate_frames_by_frame(shot, matte_report.plate_rate)
+        width = shot.image_width * MATTE_CHECK_PERCENTAGE // 100
+        height = shot.image_height * MATTE_CHECK_PERCENTAGE // 100
+        per_label = width // shot.matte.width
+
+        def shoot(name, plate_frame, label):
+            scene = scenes[name][0]
+            window.scene = scene
+            scene.frame_set(plate_frames.index(plate_frame) + 1)
+            found_width, found_height, pixels = render_pixels(scene, Path(work_dir) / f"matte_{name}_{label}.exr")
+            check((found_width, found_height) == (width, height), f"the matte check rendered {found_width} by {found_height}")
+            return pixels
+
+        def at(pixels, x, y):
+            """The rgb of the pixel in column x of row y, rows from the top."""
+            offset = 4 * ((height - 1 - int(y)) * width + int(x))
+            return pixels[offset : offset + 3]
+
+        def apart(found, expected):
+            return max(abs(a - b) for a, b in zip(found, expected))
+
+        def seen_at(scene, world):
+            view = world_to_camera_view(scene, scene.camera, world)
+            return view.x * width, (1.0 - view.y) * height
+
+        def in_render(rectangle):
+            return [value * per_label for value in rectangle]
+
+        def inside(rectangle, x, y, margin=0):
+            return rectangle[0] - margin <= x < rectangle[2] + margin and rectangle[1] - margin <= y < rectangle[3] + margin
+
+        table_point = matte_report.mesh_roots[0].matrix_world
+
+        def on_table(mesh_point):
+            # A mesh's own point, in the Blender axes the glTF importer left its vertices in
+            return table_point @ Vector(convert.point_to_blender(mesh_point))
+
+        for plate_frame, other_frame in ((plate_a, plate_b), (plate_b, plate_a)):
+            with_front = plate_frame == plate_a
+            for _, _, objects in scenes.values():
+                objects.front.hide_render = not with_front
+            with_matte = shoot("matte", plate_frame, f"frame{plate_frame}")
+            plain = shoot("plain", plate_frame, f"frame{plate_frame}")
+            removed, added = (in_render(rectangle) for rectangle in rectangles[plate_frame])
+            name = f"matte composite, plate frame {plate_frame}"
+
+            # Where the synthetic shot says the rectangles are is where Blender's camera sees them
+            for point, rectangle, kind in (
+                (synthetic_shot.matte_removed_point(plate_frame), removed, "removed"),
+                (synthetic_shot.matte_added_point(plate_frame), added, "added"),
+            ):
+                x, y = seen_at(matte_scene, on_table(point))
+                check(inside(rectangle, x, y), f"{name}: the {kind} rectangle {rectangle} is not about its point, seen at ({x:.1f}, {y:.1f})")
+
+            # A point of the table that no rectangle covers shows the plate in both
+            plate_x, plate_y = seen_at(matte_scene, on_table((0.0, 0.0, -0.35)))
+            plate_color = at(plain, plate_x, plate_y)
+            check(not inside(removed, plate_x, plate_y, 2), f"{name}: the plate is read inside the removed rectangle")
+            check(apart(plate_color, MATTE_BEHIND_COLOR) > 0.3, f"{name}: the table does not hide the card under it, {plate_color}")
+
+            middle = ((removed[0] + removed[2]) / 2.0, (removed[1] + removed[3]) / 2.0)
+            corners = [
+                (removed[0] + 2, removed[1] + 2),
+                (removed[2] - 3, removed[1] + 2),
+                (removed[0] + 2, removed[3] - 3),
+                (removed[2] - 3, removed[3] - 3),
+            ]
+            for x, y in [middle, *corners]:
+                without, found = at(plain, x, y), at(with_matte, x, y)
+                print(f"{name}, removed at ({x:.0f}, {y:.0f}): without the matte {tuple(round(c, 3) for c in without)}, with it {tuple(round(c, 3) for c in found)}")
+                check(apart(without, plate_color) < MATTE_COLOR_TOLERANCE, f"{name}: the mesh does not hide the card at ({x:.0f}, {y:.0f}) without the matte, {without}")
+                check(apart(found, MATTE_BEHIND_COLOR) < MATTE_COLOR_TOLERANCE, f"{name}: the card does not show through the removed rectangle at ({x:.0f}, {y:.0f}), {found}")
+
+            corners = [
+                (added[0] + 2, added[1] + 2),
+                (added[2] - 3, added[1] + 2),
+                (added[0] + 2, added[3] - 3),
+                (added[2] - 3, added[3] - 3),
+            ]
+            for x, y in corners:
+                without, found = at(plain, x, y), at(with_matte, x, y)
+                print(f"{name}, added at ({x:.0f}, {y:.0f}): without the matte {tuple(round(c, 3) for c in without)}, with it {tuple(round(c, 3) for c in found)}")
+                check(apart(without, MATTE_BEHIND_COLOR) < MATTE_COLOR_TOLERANCE, f"{name}: the card is not at ({x:.0f}, {y:.0f}) without the matte, {without}")
+                check(apart(found, plate_color) < MATTE_COLOR_TOLERANCE, f"{name}: the plate does not show in the added rectangle at ({x:.0f}, {y:.0f}), {found}")
+
+            if with_front:
+                # The card before the mesh is nearer than the object the label added, so it stays
+                x, y = seen_at(matte_scene, scenes["matte"][2].front.matrix_world.translation)
+                without, found = at(plain, x, y), at(with_matte, x, y)
+                print(f"{name}, the card in front at ({x:.0f}, {y:.0f}): without the matte {tuple(round(c, 3) for c in without)}, with it {tuple(round(c, 3) for c in found)}")
+                check(inside(added, x, y), f"{name}: the card in front is not inside the added rectangle, at ({x:.1f}, {y:.1f})")
+                check(apart(without, MATTE_FRONT_COLOR) < MATTE_COLOR_TOLERANCE, f"{name}: the card in front does not show without the matte, {without}")
+                check(apart(found, MATTE_FRONT_COLOR) < MATTE_COLOR_TOLERANCE, f"{name}: the added rectangle cuts the card in front of the mesh, {found}")
+
+            # Outside the two rectangles the composite is the one without the matte, and that
+            # holds where the other frame's rectangles are
+            worst, changed = 0.0, 0
+            for y in range(height):
+                for x in range(width):
+                    difference = apart(at(with_matte, x, y), at(plain, x, y))
+                    if inside(removed, x, y) or inside(added, x, y):
+                        changed += difference > 0.3
+                    else:
+                        worst = max(worst, difference)
+            print(f"{name}: outside the rectangles the composite is off the one without the matte by at most {worst:.5f}, and {changed} pixels inside them changed")
+            check(worst < 0.01, f"{name}: the matte changes the composite outside its rectangles, by {worst:.4f}")
+            check(changed > 0.8 * 2 * (2 * synthetic_shot.MATTE_RECTANGLE_HALF * per_label) ** 2, f"{name}: only {changed} pixels changed inside the rectangles")
+            for rectangle in rectangles[other_frame]:
+                other = in_render(rectangle)
+                x, y = (other[0] + other[2]) / 2.0, (other[1] + other[3]) / 2.0
+                check(
+                    apart(at(with_matte, x, y), at(plain, x, y)) < 0.01,
+                    f"{name}: the labels of plate frame {other_frame} are applied at ({x:.0f}, {y:.0f})",
+                )
+
+        # The shade's shadow falls on the table mesh. The cards are out, so the plate shows it.
+        for _, _, objects in scenes.values():
+            objects.behind.hide_render = objects.front.hide_render = True
+            objects.shade.hide_render = objects.sun.hide_render = False
+        with_matte = shoot("matte", plate_a, "shadow")
+        plain = shoot("plain", plate_a, "shadow")
+        removed, added = (in_render(rectangle) for rectangle in rectangles[plate_a])
+        name = "matte composite, the shadow"
+        plate_x, plate_y = seen_at(matte_scene, on_table((0.45, 0.0, -0.45)))
+        plate_color = at(plain, plate_x, plate_y)
+        x, y = (removed[0] + removed[2]) / 2.0, (removed[1] + removed[3]) / 2.0
+        without, found = at(plain, x, y), at(with_matte, x, y)
+        print(f"{name}, removed at ({x:.0f}, {y:.0f}): the plate {tuple(round(c, 3) for c in plate_color)}, without the matte {tuple(round(c, 3) for c in without)}, with it {tuple(round(c, 3) for c in found)}")
+        check(sum(without) < 0.8 * sum(plate_color), f"{name}: the shade's shadow is not on the table without the matte, {without}")
+        check(apart(found, plate_color) < MATTE_COLOR_TOLERANCE, f"{name}: the mesh's shadow is on the plate inside the removed rectangle, {found}")
+        beside = None
+        middle = synthetic_shot.matte_removed_point(plate_a)
+        for offset in ((0.0, 0.0, -0.25), (0.25, 0.0, 0.0), (0.0, 0.0, 0.25), (-0.25, 0.0, 0.0)):
+            point = tuple(a + b for a, b in zip(middle, offset))
+            x, y = seen_at(matte_scene, on_table(point))
+            if max(abs(point[0]), abs(point[2])) < 0.45 and not inside(removed, x, y, 4):
+                beside = (x, y)
+                break
+        check(beside is not None, f"{name}: no point of the table beside the removed rectangle is under the shade")
+        if beside is not None:
+            without, found = at(plain, *beside), at(with_matte, *beside)
+            print(f"{name}, beside the rectangle at ({beside[0]:.0f}, {beside[1]:.0f}): without the matte {tuple(round(c, 3) for c in without)}, with it {tuple(round(c, 3) for c in found)}")
+            check(sum(without) < 0.8 * sum(plate_color), f"{name}: the shade's shadow does not reach beside the removed rectangle, {without}")
+            check(apart(found, without) < 0.01, f"{name}: the shadow beside the removed rectangle is not the one without the matte, {found}")
+    finally:
+        window.scene = shown
+        for scene, _, _ in scenes.values():
+            bpy.data.scenes.remove(scene)
+        bpy.data.orphans_purge(do_recursive=True)
+
+    for operator in (operators.IMPORT_SCENE_OT_mikan_shot, operators.IMPORT_SCENE_OT_mikan_recording):
+        check("with_matte" in operator.__annotations__, f"{operator.bl_idname} has no setting to leave the matte out")
+
+
 def check_imported_shot(scene, shot, report):
     """What every import is checked for: the camera, the frame range, the reprojection, the
-    avatars, the sound strips, the lights, the shapes and the surfaces. Returns the texture
+    avatars, the sound strips, the lights, the matte, the shapes and the surfaces. Returns the texture
     movie images the scene's shapes and surfaces play."""
     check(report.scene is scene, f"the report of {shot.folder.name} names another scene")
     check(scene.camera is report.camera, f"{scene.name}: the scene camera is not the imported one")
@@ -2461,6 +3800,11 @@ def check_imported_shot(scene, shot, report):
     report_avatars(shot, report)
     check_sound_strips(scene, shot, report)
     check_lights(scene, shot, report)
+    check_boxes(scene, shot, report)
+    check_models(scene, shot, report)
+    check_stencils(scene, shot, report)
+    check_pixel_grids(scene, shot, report)
+    check_matte(scene, shot, report)
     materials = check_shapes(scene, shot, report) if shot.shapes else {}
     if shot.surfaces:
         return check_surfaces(scene, shot, report, materials)
@@ -2494,6 +3838,15 @@ def check_recording_names(shots, reports):
         named.extend(report.toon_materials)
         for obj in report.surfaces:
             named.extend([obj.parent, obj.data, obj.data.materials[0]])
+        for root in report.models:
+            for obj in root.children_recursive:
+                if obj.type == "MESH":
+                    named.extend([obj.data, *obj.data.materials])
+        for obj in report.boxes + report.stencils:
+            named.append(obj.data)
+        for obj in report.pixel_grids:
+            tree, _, picture, _, _ = pixel_grid_parts(obj)
+            named.extend([obj.data, obj.data.materials[0], picture.image, tree.animation_data.action])
         for datablock in named:
             check(
                 label in datablock.name and not re.search(r"\.\d{3}$", datablock.name),
@@ -2527,7 +3880,7 @@ def check_recording(path, test_card=False, work_dir=None, frame_index=None, blan
 
 def check_synthetic_recording(work_dir):
     folder = synthetic_shot.write_synthetic_recording(
-        Path(work_dir) / "recording", with_shapes=True, with_lights=True, with_surfaces=True
+        Path(work_dir) / "recording", with_shapes=True, with_lights=True, with_surfaces=True, with_content=True
     )
     for name, _, _, frame_count, _ in synthetic_shot.RECORDING_SHOTS:
         write_texture_movies(folder / name, frame_count)
@@ -2565,6 +3918,8 @@ def check_synthetic_recording(work_dir):
         check_synthetic_mesh_placement(report)
         check_synthetic_lights(shot, report)
         check_synthetic_surfaces(report.scene, shot, report)
+        check_synthetic_content(shot, report)
+    check(shots[0].models[0].mesh_path == shots[1].models[0].mesh_path, "the shots do not share the model's mesh")
     check(shots[0].surfaces[0].mesh_path == shots[1].surfaces[0].mesh_path, "the shots do not share the surface's mesh")
     check(
         reports[0].scene.frame_end != reports[1].scene.frame_end,
@@ -2625,7 +3980,7 @@ def main():
         else:
             if synthetic:
                 folder = synthetic_shot.write_synthetic_shot(
-                    Path(work_dir) / "shot", with_shapes=True, with_lights=True, with_surfaces=True
+                    Path(work_dir) / "shot", with_shapes=True, with_lights=True, with_surfaces=True, with_content=True
                 )
                 write_texture_movies(folder, synthetic_shot.FRAME_COUNT)
             else:
@@ -2642,6 +3997,12 @@ def main():
                 check_synthetic_lights(shot, report)
                 check_light_keys_follow_the_camera(scene, shot)
                 check_light_without_cone_or_range(scene, shot)
+                check_synthetic_content(shot, report)
+                check_pixel_grid_rows_follow_the_camera(scene, shot)
+                check_box_render(shot, work_dir)
+                check_stencil_render(shot, work_dir)
+                check_pixel_grid_render(shot, report, work_dir)
+                check_matte_composite(work_dir)
                 check_shape_render(scene, shot, report, work_dir)
                 check_synthetic_surfaces(scene, shot, report)
                 check_surface_render(shot, work_dir)
@@ -2649,6 +4010,7 @@ def main():
                 check_quad_of_a_color_alpha_movie(scene, shot)
                 check_texture_frame_count_warnings(scene, shot)
                 check_unusable_stems_are_skipped(scene, shot, work_dir)
+                check_stem_drift_correction(shot, work_dir)
                 check_synthetic_mesh_placement(report)
                 check_avatar_keying(scene, shot)
                 check_toon_material_render(work_dir)

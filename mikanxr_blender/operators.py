@@ -15,11 +15,12 @@ def _report_import(operator, report: build_scene.ImportReport, shot):
         operator.report({"WARNING"}, warning)
     for info in report.infos:
         operator.report({"INFO"}, info)
+    shapes = len(report.shapes) + len(report.boxes) + len(report.models) + len(report.surfaces)
     operator.report(
         {"INFO"},
-        f"Imported {shot.frame_count} camera frames, {len(report.mesh_roots)} meshes, "
-        f"{len(report.avatars)} avatars, {len(report.shapes) + len(report.surfaces)} shapes, {len(report.lights)} lights and "
-        f"{len(report.sound_strips)} audio stems "
+        f"Imported {shot.frame_count} camera frames, {len(report.mesh_roots)} meshes, {len(report.stencils)} stencils, "
+        f"{len(report.avatars)} avatars, {shapes} shapes, {len(report.lights)} spot lights, "
+        f"{len(report.pixel_grids)} pixel grids and {len(report.sound_strips)} audio stems "
         f"from {shot.folder.name}.",
     )
 
@@ -53,6 +54,14 @@ class IMPORT_SCENE_OT_mikan_shot(bpy.types.Operator, ImportHelper):
         description="Set up the compositor to lay the render over the plate",
         default=True,
     )
+    with_matte: BoolProperty(
+        name="Occlusion Matte",
+        description=(
+            "Correct the occlusion meshes' outlines with the shot's matte, when it has one. "
+            "This adds a view layer, so a render can take up to twice as long"
+        ),
+        default=True,
+    )
     avatar_shading: EnumProperty(
         name="Avatar Shading",
         description="The materials an avatar renders with",
@@ -68,7 +77,11 @@ class IMPORT_SCENE_OT_mikan_shot(bpy.types.Operator, ImportHelper):
             return {"CANCELLED"}
 
         report = build_scene.build_scene(
-            context, shot, with_compositor=self.with_compositor, avatar_shading=self.avatar_shading
+            context,
+            shot,
+            with_compositor=self.with_compositor,
+            avatar_shading=self.avatar_shading,
+            with_matte=self.with_matte,
         )
         _report_import(self, report, shot)
         return {"FINISHED"}
@@ -111,6 +124,14 @@ class IMPORT_SCENE_OT_mikan_recording(bpy.types.Operator, ImportHelper):
         description="Set up each scene's compositor to lay the render over the plate",
         default=True,
     )
+    with_matte: BoolProperty(
+        name="Occlusion Matte",
+        description=(
+            "Correct the occlusion meshes' outlines with each shot's matte, when it has one. "
+            "This adds a view layer to the scene, so a render can take up to twice as long"
+        ),
+        default=True,
+    )
     avatar_shading: EnumProperty(
         name="Avatar Shading",
         description="The materials an avatar renders with",
@@ -133,6 +154,7 @@ class IMPORT_SCENE_OT_mikan_recording(bpy.types.Operator, ImportHelper):
         layout = self.layout
         layout.use_property_split = False
         layout.prop(self, "with_compositor")
+        layout.prop(self, "with_matte")
         layout.prop(self, "avatar_shading")
         layout.prop(self, "all_shots")
         if not self.all_shots:
@@ -166,7 +188,11 @@ class IMPORT_SCENE_OT_mikan_recording(bpy.types.Operator, ImportHelper):
         for warning in recording.warnings:
             self.report({"WARNING"}, warning)
         reports = build_scene.build_recording(
-            context, shots, with_compositor=self.with_compositor, avatar_shading=self.avatar_shading
+            context,
+            shots,
+            with_compositor=self.with_compositor,
+            avatar_shading=self.avatar_shading,
+            with_matte=self.with_matte,
         )
         for shot, report in zip(shots, reports):
             _report_import(self, report, shot)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +58,8 @@ class ShotMesh:
     path: Path
     local_to_world: Matrix
     client_holdout: bool = True
+    # The stencil's cull mode, one of CULL_MODES. The import reports it and does not apply it.
+    cull_mode: str = "none"
 
 
 @dataclass
@@ -153,6 +156,70 @@ class ShotShape:
     sampler: str = ""
     # The name of one of the shot's textures, or None when the shape has no picture
     texture: str | None = None
+    casts_shadow: bool = False
+
+
+@dataclass
+class ShotBox:
+    """A box shape the scene drew: size_x by size_y by size_z meters along its local axes,
+    centred on the origin. Each face carries the whole picture (convert.box_faces)."""
+
+    name: str
+    size_x: float
+    size_y: float
+    size_z: float
+    # Shape local to Mikan world. It does not carry the size.
+    local_to_world: Matrix
+    casts_shadow: bool = False
+    material: str = ""
+    sampler: str = ""
+    # The name of one of the shot's textures, or None when the shape has no picture
+    texture: str | None = None
+
+
+@dataclass
+class ShotModelShape:
+    """A model shape the scene drew. The mesh is a glTF file in the model's own space, with
+    its own materials. A bound picture covers every mesh of it through that mesh's UVs."""
+
+    name: str
+    # The model's file. The shot may name a file it does not hold.
+    mesh_path: Path
+    # Model local to Mikan world, as it stood when the shot began
+    local_to_world: Matrix
+    casts_shadow: bool = False
+    material: str = ""
+    sampler: str = ""
+    # The name of one of the shot's textures, or None when no picture is bound
+    texture: str | None = None
+
+
+@dataclass
+class ShotShapes:
+    """What load_shapes reads from the shapes block, each kind apart."""
+
+    quads: list = field(default_factory=list)
+    boxes: list = field(default_factory=list)
+    models: list = field(default_factory=list)
+    surfaces: list = field(default_factory=list)
+
+
+@dataclass
+class ShotStencil:
+    """A quad or a box stencil of the scene. A quad is width by height in its local XY plane
+    and a box size_x by size_y by size_z along its local axes, both centred on the origin, in
+    meters."""
+
+    name: str
+    kind: str
+    # (width, height) of a quad, (size_x, size_y, size_z) of a box
+    size: tuple
+    # Stencil local to Mikan world. It does not carry the size.
+    local_to_world: Matrix
+    # A quad stencil's own flag. The import reports it and does not apply it.
+    double_sided: bool = False
+    # One of CULL_MODES. The import reports it and does not apply it.
+    cull_mode: str = "none"
 
 
 @dataclass
@@ -195,6 +262,38 @@ class ShotLight:
 
 
 @dataclass
+class ShotPixelGrid:
+    """A DMX pixel grid of the scene's stage: a panel of columns by rows pixels facing its
+    local +Z, columns along local +X and rows along local -Y, centred on the origin. Its
+    pixels over the shot are an image with a column per pixel, row major from the panel's
+    upper left, and a row per plate frame, the first frame at the top."""
+
+    name: str
+    # Grid local to Mikan world, as it stood when the shot began
+    local_to_world: Matrix
+    columns: int
+    rows: int
+    # A pixel's box (x, y, z) and the centre to centre spacing (x, y), in millimeters
+    pixel_size_mm: tuple
+    pixel_separation_mm: tuple
+    # The emitter spec, which the import takes as one pixel's
+    max_wattage: float
+    lumens_per_watt: float
+    # The image of the pixels, columns * rows wide
+    pixels_path: Path
+    # The image's height, a row per plate frame
+    image_rows: int
+
+
+@dataclass
+class ShotLights:
+    """What load_lights reads from lights.json, each kind apart."""
+
+    spots: list = field(default_factory=list)
+    pixel_grids: list = field(default_factory=list)
+
+
+@dataclass
 class ShotLens:
     """The camera's depth of field, as it stood when the shot began."""
 
@@ -202,6 +301,25 @@ class ShotLens:
     focus_distance: float = 1.0
     # The entrance pupil's diameter in millimeters. 0 is no depth of field.
     aperture_diameter_mm: float = 0.0
+
+
+@dataclass
+class ShotMatte:
+    """The occlusion matte's labels: one 8-bit grey image per plate frame, the plate's size or
+    a fraction of it. A label corrects the occlusion meshes' outline at its pixel."""
+
+    folder: Path
+    # The printf pattern a plate frame's index, from 0, goes into for its image's name
+    pattern: str
+    width: int
+    height: int
+    # The plate frames that have an image, from frame 0
+    frame_count: int
+    # The half width, in plate pixels, of the band about a mesh's outline the labels may change
+    band_px: int
+
+    def image_path(self, plate_frame: int) -> Path:
+        return self.folder / (self.pattern % plate_frame)
 
 
 @dataclass
@@ -224,11 +342,21 @@ class Shot:
     textures: list = field(default_factory=list)
     # The quad shapes
     shapes: list = field(default_factory=list)
+    # The box shapes
+    boxes: list = field(default_factory=list)
+    # The model shapes
+    models: list = field(default_factory=list)
     # The surface shapes
     surfaces: list = field(default_factory=list)
+    # The quad and box stencils. The model stencils are the meshes.
+    stencils: list = field(default_factory=list)
+    # The spot lights
     lights: list = field(default_factory=list)
+    pixel_grids: list = field(default_factory=list)
     # A shot without a lens member has no depth of field
     lens: ShotLens = field(default_factory=ShotLens)
+    # None when the shot has no occlusion matte, or one the loader skipped
+    matte: ShotMatte | None = None
     version: int = 1
     # Set when the shot is one of a recording's: the recording's id, the shot's place in it,
     # and the scene it recorded
@@ -552,20 +680,6 @@ def stem_measured_rate(stem: AudioStem) -> float | None:
     return (last_frame - first_frame) * 1.0e6 / (last_time - first_time)
 
 
-def stem_offset_ms(stem: AudioStem, time_us: int) -> float | None:
-    """How far from its picture the sound recorded at a plate time is heard, in milliseconds,
-    when the stem plays from plate time 0 at its nominal rate.
-
-    Positive is sound after picture. None when the anchors give no rate.
-    """
-    rate = stem_measured_rate(stem)
-    if rate is None:
-        return None
-    first_frame, first_time = stem.anchors[0]
-    frame = first_frame + (time_us - first_time) * rate / 1.0e6
-    return (frame / stem.sample_rate - time_us / 1.0e6) * 1000.0
-
-
 def _name_of(entry: dict, label: str) -> str:
     name = entry.get("name")
     if not isinstance(name, str) or not name:
@@ -623,8 +737,16 @@ def load_textures(folder: Path, block, shared: Path | None = None) -> list:
 
 
 SHAPE_KIND_QUAD = "quad"
+SHAPE_KIND_BOX = "box"
+SHAPE_KIND_MODEL = "model"
 SHAPE_KIND_SURFACE = "surface"
-SHAPE_KINDS = (SHAPE_KIND_QUAD, SHAPE_KIND_SURFACE)
+SHAPE_KINDS = (SHAPE_KIND_QUAD, SHAPE_KIND_BOX, SHAPE_KIND_MODEL, SHAPE_KIND_SURFACE)
+# The kinds whose entry names a mesh file
+SHAPE_KINDS_WITH_A_MESH = (SHAPE_KIND_MODEL, SHAPE_KIND_SURFACE)
+
+# A stencil's cull mode, by its project name. With an axis, the stencil draws only while the
+# camera is on the positive side of that local axis.
+CULL_MODES = ("none", "zAxis", "yAxis", "xAxis")
 
 
 def _flag(entry: dict, key: str, default: bool, label: str) -> bool:
@@ -634,19 +756,27 @@ def _flag(entry: dict, key: str, default: bool, label: str) -> bool:
     return value
 
 
-def load_shapes(folder: Path, block, textures: list, warnings: list, shared: Path | None = None):
-    """(quads, surfaces): the shapes shot.json's shapes block names that the add-on builds.
+def _cull_mode(entry: dict, label: str) -> str:
+    """An entry's cull mode, "none" when it has none. A mode the add-on does not know is kept
+    as it is written, since the import only reports it."""
+    value = entry.get("cull_mode", "none")
+    if not isinstance(value, str) or not value:
+        raise ShotError(f"{label} 'cull_mode' is not a name.")
+    return value
 
-    A shape of a kind it does not build is skipped, and so is a surface with no mesh, which is
-    how the shot lists one that showed nothing when the shot began. A shape naming a texture
-    the shot does not list, or one of a layout the add-on does not read, keeps no picture.
-    Each adds a line to warnings. A surface's mesh file is not required to exist.
+
+def load_shapes(folder: Path, block, textures: list, warnings: list, shared: Path | None = None) -> ShotShapes:
+    """The shapes shot.json's shapes block names that the add-on builds, each kind apart.
+
+    A shape of a kind it does not build is skipped, and so is a surface or a model with no
+    mesh, which is how the shot lists one it had no mesh for when the shot began. A shape
+    naming a texture the shot does not list, or one of a layout the add-on does not read,
+    keeps no picture. Each adds a line to warnings. A mesh file is not required to exist.
     """
     if not isinstance(block, list):
         raise ShotError(f"{MANIFEST_NAME} 'shapes' is not a list.")
     layouts = {texture.name: texture.layout for texture in textures}
-    quads = []
-    surfaces = []
+    shapes = ShotShapes()
     for index, entry in enumerate(block):
         label = f"{MANIFEST_NAME} shape {index}"
         if not isinstance(entry, dict):
@@ -672,37 +802,91 @@ def load_shapes(folder: Path, block, textures: list, warnings: list, shared: Pat
             texture = None
         common = dict(
             name=name,
-            double_sided=double_sided,
             local_to_world=matrix_from_row_major(_require(entry, "transform", MANIFEST_NAME)),
+            # A surface casts a shadow unless the shot says otherwise. The other kinds cast
+            # none when the shot does not say, as the shots written before the key had it.
+            casts_shadow=_flag(entry, "casts_shadow", kind == SHAPE_KIND_SURFACE, label),
             material=_optional_string(entry, "material", label) or "",
             sampler=_optional_string(entry, "sampler", label) or "",
             texture=texture,
         )
-        if kind == SHAPE_KIND_SURFACE and "mesh" not in entry:
+        if kind in SHAPE_KINDS_WITH_A_MESH and "mesh" not in entry:
             warnings.append(f"The shape '{name}' is skipped: the shot holds no mesh for it.")
             continue
         if kind == SHAPE_KIND_SURFACE:
             alpha_cutoff = _non_negative_number(entry, "alpha_cutoff", label) if "alpha_cutoff" in entry else 0.5
             if alpha_cutoff > 1.0:
                 raise ShotError(f"{label} has no valid 'alpha_cutoff'.")
-            surfaces.append(
+            shapes.surfaces.append(
                 ShotSurface(
                     mesh_path=_path_in_folder(folder, entry.get("mesh", ""), MANIFEST_NAME, shared),
                     alpha_cutoff=alpha_cutoff,
-                    casts_shadow=_flag(entry, "casts_shadow", True, label),
+                    double_sided=double_sided,
+                    **common,
+                )
+            )
+        elif kind == SHAPE_KIND_MODEL:
+            shapes.models.append(
+                ShotModelShape(
+                    mesh_path=_path_in_folder(folder, entry.get("mesh", ""), MANIFEST_NAME, shared), **common
+                )
+            )
+        elif kind == SHAPE_KIND_BOX:
+            shapes.boxes.append(
+                ShotBox(
+                    size_x=_positive_number(entry, "size_x", label),
+                    size_y=_positive_number(entry, "size_y", label),
+                    size_z=_positive_number(entry, "size_z", label),
                     **common,
                 )
             )
         else:
-            quads.append(
+            shapes.quads.append(
                 ShotShape(
                     kind=kind,
                     width=_positive_number(entry, "width", label),
                     height=_positive_number(entry, "height", label),
+                    double_sided=double_sided,
                     **common,
                 )
             )
-    return quads, surfaces
+    return shapes
+
+
+STENCIL_KIND_QUAD = "quad"
+STENCIL_KIND_BOX = "box"
+STENCIL_KINDS = (STENCIL_KIND_QUAD, STENCIL_KIND_BOX)
+
+
+def load_stencils(block, warnings: list) -> list:
+    """The quad and box stencils shot.json's stencils block names.
+
+    A stencil of a kind the add-on does not build is skipped, with a line added to warnings.
+    """
+    if not isinstance(block, list):
+        raise ShotError(f"{MANIFEST_NAME} 'stencils' is not a list.")
+    stencils = []
+    for index, entry in enumerate(block):
+        label = f"{MANIFEST_NAME} stencil {index}"
+        if not isinstance(entry, dict):
+            raise ShotError(f"{label} is malformed.")
+        name = _name_of(entry, label)
+        kind = entry.get("kind")
+        if kind not in STENCIL_KINDS:
+            warnings.append(f"The stencil '{name}' is skipped: its kind {kind!r} is not one this add-on builds.")
+            continue
+        keys = ("width", "height") if kind == STENCIL_KIND_QUAD else ("size_x", "size_y", "size_z")
+        stencils.append(
+            ShotStencil(
+                name=name,
+                kind=kind,
+                size=tuple(_positive_number(entry, key, label) for key in keys),
+                local_to_world=matrix_from_row_major(_require(entry, "transform", MANIFEST_NAME)),
+                double_sided=_flag(entry, "double_sided", False, label),
+                cull_mode=_cull_mode(entry, label),
+            )
+        )
+    return stencils
 
 
 def _non_negative_number(entry: dict, key: str, label: str) -> float:
@@ -736,23 +920,95 @@ def _read_light_keys(entry: dict, label: str) -> list:
     return keys
 
 
-LIGHT_KINDS = ("spot",)
+LIGHT_KIND_SPOT = "spot"
+LIGHT_KIND_PIXEL_GRID = "pixel_grid"
+LIGHT_KINDS = (LIGHT_KIND_SPOT, LIGHT_KIND_PIXEL_GRID)
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def load_lights(folder: Path, relative: str, warnings: list, shared: Path | None = None) -> list:
-    """The lights that lights.json names that the add-on builds.
+def png_size(path: Path):
+    """(width, height) of a PNG file from its header, or None for a file that is not one."""
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(24)
+    except OSError:
+        return None
+    if len(header) < 24 or header[:8] != _PNG_SIGNATURE or header[12:16] != b"IHDR":
+        return None
+    return struct.unpack(">II", header[16:24])
 
-    A light of a kind it does not build is skipped, with a line added to warnings.
+
+def _positive_numbers(entry: dict, key: str, count: int, label: str) -> tuple:
+    values = entry.get(key)
+    if not isinstance(values, list) or len(values) != count:
+        raise ShotError(f"{label} '{key}' is not a list of {count} numbers.")
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0.0:
+            raise ShotError(f"{label} '{key}' holds a value that is not a number above 0.")
+    return tuple(float(value) for value in values)
+
+
+def _read_pixel_grid(
+    folder: Path, entry: dict, name: str, label: str, file_name: str, frame_count: int, warnings: list, shared
+):
+    """A pixel grid of lights.json, or None with a line added to warnings for a grid whose
+    image is missing, is not a PNG, or is not one column per pixel wide."""
+    columns = _positive_int(entry, "columns", label)
+    rows = _positive_int(entry, "rows", label)
+    grid = ShotPixelGrid(
+        name=name,
+        local_to_world=matrix_from_row_major(_require(entry, "transform", file_name)),
+        columns=columns,
+        rows=rows,
+        pixel_size_mm=_positive_numbers(entry, "pixel_size_mm", 3, label),
+        pixel_separation_mm=_positive_numbers(entry, "pixel_separation_mm", 2, label),
+        max_wattage=_non_negative_number(entry, "max_wattage", label),
+        lumens_per_watt=_non_negative_number(entry, "lumens_per_watt", label),
+        pixels_path=_path_in_folder(folder, entry.get("pixels", ""), file_name, shared),
+        image_rows=0,
+    )
+    if not grid.pixels_path.is_file():
+        warnings.append(
+            f"The pixel grid '{name}' is skipped: its image '{grid.pixels_path.name}' is missing from the shot folder."
+        )
+        return None
+    size = png_size(grid.pixels_path)
+    if size is None:
+        warnings.append(f"The pixel grid '{name}' is skipped: its image '{grid.pixels_path.name}' is not a PNG.")
+        return None
+    width, height = size
+    if width != columns * rows or height < 1:
+        warnings.append(
+            f"The pixel grid '{name}' is skipped: its image '{grid.pixels_path.name}' is {width} by {height} pixels, "
+            f"and a grid of {columns} by {rows} pixels has an image {columns * rows} wide."
+        )
+        return None
+    if height != frame_count:
+        warnings.append(
+            f"The pixel grid '{name}' has an image of {height} rows, and {file_name} says the shot has {frame_count} "
+            "frames. A plate frame past the last row shows the last row."
+        )
+    grid.image_rows = height
+    return grid
+
+
+def load_lights(folder: Path, relative: str, warnings: list, shared: Path | None = None) -> ShotLights:
+    """The lights that lights.json names that the add-on builds, the spots and the pixel grids
+    apart.
+
+    A light of a kind it does not build is skipped, and so is a pixel grid whose image the
+    add-on cannot use. Each adds a line to warnings.
     """
     path = _member_path(folder, relative, MANIFEST_NAME, shared)
     table = _read_json(path)
     _check_format(table, LIGHTS_FORMAT, 1, path.name)
-    _non_negative_int(table, "frame_count", path.name)
+    frame_count = _non_negative_int(table, "frame_count", path.name)
     entries = _require(table, "lights", path.name)
     if not isinstance(entries, list):
         raise ShotError(f"{path.name} 'lights' is not a list.")
 
-    lights = []
+    lights = ShotLights()
     for index, entry in enumerate(entries):
         label = f"{path.name} light {index}"
         if not isinstance(entry, dict):
@@ -762,7 +1018,12 @@ def load_lights(folder: Path, relative: str, warnings: list, shared: Path | None
         if kind not in LIGHT_KINDS:
             warnings.append(f"The light '{name}' is skipped: its kind {kind!r} is not one this add-on builds.")
             continue
-        lights.append(
+        if kind == LIGHT_KIND_PIXEL_GRID:
+            grid = _read_pixel_grid(folder, entry, name, label, path.name, frame_count, warnings, shared)
+            if grid is not None:
+                lights.pixel_grids.append(grid)
+            continue
+        lights.spots.append(
             ShotLight(
                 name=name,
                 kind=kind,
@@ -787,6 +1048,61 @@ def load_lens(block) -> ShotLens:
         focus_distance=_positive_number(block, "focus_distance", label),
         aperture_diameter_mm=_non_negative_number(block, "aperture_diameter_mm", label),
     )
+
+
+# A matte label's grey: the meshes cover the pixel and the real object does not, the meshes'
+# answer stands, and the real object covers the pixel though the meshes do not
+MATTE_LABEL_REMOVED = 0
+MATTE_LABEL_KEEP = 128
+MATTE_LABEL_ADDED = 255
+
+# A file name with one whole number in it, as printf writes it
+_MATTE_PATTERN = re.compile(r"[^%/\\]*%0?\d*d[^%/\\]*")
+
+
+def load_matte(folder: Path, block, plate_frame_count: int, warnings: list) -> ShotMatte | None:
+    """shot.json's matte member, or None with a line added to warnings for a matte whose
+    images are not all there, are not PNG files, or are not the size the member gives."""
+    label = f"{MANIFEST_NAME} matte"
+    if not isinstance(block, dict):
+        raise ShotError(f"{MANIFEST_NAME} has a malformed matte.")
+    pattern = block.get("pattern")
+    if not isinstance(pattern, str) or not _MATTE_PATTERN.fullmatch(pattern):
+        raise ShotError(f"{label} 'pattern' is not a file name with one %d in it.")
+    matte = ShotMatte(
+        folder=_path_in_folder(folder, block.get("folder", ""), MANIFEST_NAME),
+        pattern=pattern,
+        width=_positive_int(block, "width", label),
+        height=_positive_int(block, "height", label),
+        frame_count=_positive_int(block, "frame_count", label),
+        band_px=_non_negative_int(block, "band_px", label),
+    )
+
+    missing = [index for index in range(matte.frame_count) if not matte.image_path(index).is_file()]
+    if missing:
+        warnings.append(
+            f"The occlusion matte is skipped: {len(missing)} of its {matte.frame_count} images are missing from "
+            f"'{matte.folder.name}', the first '{matte.image_path(missing[0]).name}'."
+        )
+        return None
+    for index in range(matte.frame_count):
+        path = matte.image_path(index)
+        size = png_size(path)
+        if size is None:
+            warnings.append(f"The occlusion matte is skipped: its image '{path.name}' is not a PNG.")
+            return None
+        if size != (matte.width, matte.height):
+            warnings.append(
+                f"The occlusion matte is skipped: its image '{path.name}' is {size[0]} by {size[1]} pixels, and "
+                f"{MANIFEST_NAME} says the matte is {matte.width} by {matte.height}."
+            )
+            return None
+    if matte.frame_count != plate_frame_count:
+        warnings.append(
+            f"The occlusion matte has {matte.frame_count} images, and the shot has {plate_frame_count} frames. "
+            "A plate frame past the last image shows the last image."
+        )
+    return matte
 
 
 def _read_recording_keys(manifest: dict, shot: Shot):
@@ -866,6 +1182,7 @@ def load_shot(path) -> Shot:
                 path=mesh_path,
                 local_to_world=matrix_from_row_major(_require(entry, "transform", MANIFEST_NAME)),
                 client_holdout=bool(entry.get("client_holdout", True)),
+                cull_mode=_cull_mode(entry, f"{MANIFEST_NAME} mesh {index}"),
             )
         )
 
@@ -902,10 +1219,18 @@ def load_shot(path) -> Shot:
         shot.textures = load_textures(folder, manifest["textures"], shared)
 
     if "shapes" in manifest:
-        shot.shapes, shot.surfaces = load_shapes(folder, manifest["shapes"], shot.textures, shot.warnings, shared)
+        shapes = load_shapes(folder, manifest["shapes"], shot.textures, shot.warnings, shared)
+        shot.shapes, shot.boxes, shot.models, shot.surfaces = shapes.quads, shapes.boxes, shapes.models, shapes.surfaces
+
+    if "stencils" in manifest:
+        shot.stencils = load_stencils(manifest["stencils"], shot.warnings)
 
     if "lights" in manifest:
-        shot.lights = load_lights(folder, manifest["lights"], shot.warnings, shared)
+        lights = load_lights(folder, manifest["lights"], shot.warnings, shared)
+        shot.lights, shot.pixel_grids = lights.spots, lights.pixel_grids
+
+    if "matte" in manifest:
+        shot.matte = load_matte(folder, manifest["matte"], shot.frame_count, shot.warnings)
 
     return shot
 
@@ -1079,6 +1404,13 @@ def _hold_by_frame(numbers: list, records: list, first_frame: int) -> list:
         current = first.get(number, current)
         held.append((number, current))
     return held
+
+
+def plate_frames_by_frame(shot: Shot, plate_rate: float = 0.0) -> list:
+    """The index of the plate frame in view on each Blender frame, from frame 1 to the last
+    record's frame: the index of the camera record records_by_frame gives for it."""
+    held = _hold_by_frame(frame_numbers(shot, plate_rate), list(range(len(shot.frames))), first_frame=1)
+    return [index for _, index in held]
 
 
 def light_keys_by_frame(shot: Shot, light: ShotLight, plate_rate: float = 0.0):
