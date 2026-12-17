@@ -4024,6 +4024,51 @@ def check_matte_composite(work_dir):
         check("with_matte" in operator.__annotations__, f"{operator.bl_idname} has no setting to leave the matte out")
 
 
+def check_eevee_composite(work_dir):
+    """Renders the synthetic matte shot in EEVEE, imported with the matte and without, beside
+    the same scene in Cycles. EEVEE knows no shadow catcher, so the meshes are held out by
+    their material: the plate shows over them at its own brightness, and they hide the card
+    under the table. No light is in the scene, so Cycles has no shadow there either. The matte
+    needs what only Cycles has, and in EEVEE the composite must be the one without it."""
+    rate = 1.0e6 / synthetic_shot.FRAME_PERIOD_US
+    folder = synthetic_shot.write_synthetic_shot(Path(work_dir) / "eevee shot", with_avatars=False, with_audio=False, with_matte=True)
+    make_texture_movie(folder / "plate.mp4", synthetic_shot.FRAME_COUNT, rate, color_at=lambda index, u, v: MATTE_PLATE_COLOR)
+    shot = load_shot(folder)
+    window = bpy.context.window
+    shown = window.scene
+    scenes = []
+    try:
+        pictures = {}
+        for name, with_matte in (("plain", False), ("matte", True)):
+            scene, report, _ = matte_check_scene(shot, f"eevee {name} check", with_matte, 0, 0)
+            scenes.append(scene)
+            window.scene = scene
+            scene.frame_set(1)
+            cycles = scene.render.engine
+            for engine in (cycles, "BLENDER_EEVEE"):
+                scene.render.engine = engine
+                width, height, pixels = render_pixels(scene, Path(work_dir) / f"eevee_{name}_{engine}.exr")
+                rows = [[pixels[4 * (y * width + x) : 4 * (y * width + x) + 3] for x in range(width)] for y in range(height)]
+                pictures[name, engine == cycles] = rows
+
+        def off(first, second):
+            """The share of pixels that differ."""
+            apart = [max(abs(a - b) for a, b in zip(p, q)) > 0.05 for one, other in zip(first, second) for p, q in zip(one, other)]
+            return sum(apart) / len(apart)
+
+        by_cycles = off(pictures["plain", False], pictures["plain", True])
+        by_matte = off(pictures["matte", False], pictures["plain", False])
+        print(f"eevee composite: {by_cycles:.2%} of the pixels differ from Cycles, and {by_matte:.2%} with the matte from without")
+        # The two engines soften a mesh's edge differently, and nothing else may differ
+        check(by_cycles < 0.02, f"eevee composite: {by_cycles:.2%} of the pixels are not as Cycles renders them")
+        check(by_matte < 0.001, f"eevee composite: the matte changes {by_matte:.2%} of the pixels, where EEVEE cannot apply it")
+    finally:
+        window.scene = shown
+        for scene in scenes:
+            bpy.data.scenes.remove(scene)
+        bpy.data.orphans_purge(do_recursive=True)
+
+
 def check_matte_of_moved_meshes(work_dir):
     """A mesh that moved during a shot with a matte hides and catches in both view layers, as a
     stencil does, and only the mesh that held still is the matte's. A shot whose only mesh
@@ -4290,6 +4335,7 @@ def main():
                 check_stencil_render(shot, work_dir)
                 check_pixel_grid_render(shot, report, work_dir)
                 check_matte_composite(work_dir)
+                check_eevee_composite(work_dir)
                 check_matte_of_moved_meshes(work_dir)
                 check_shape_render(scene, shot, report, work_dir)
                 check_synthetic_surfaces(scene, shot, report)

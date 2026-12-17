@@ -402,6 +402,7 @@ A model can come in with two copies of one material, such as `Clothing` and `Clo
 - A surface's alpha is a half of an H.264 movie, which the compression blurs a little, so the cut edge can shimmer by a pixel from frame to frame. The cut is hard: a pixel shows or it does not, and a soft edge in the picture becomes a step at the cutoff.
 - Only camera rays see a surface's picture. To the rays of a reflection a surface that casts a shadow is black.
 - A surface's shadow needs a shadow catcher to land on. A shot with no occlusion meshes has none, so its surfaces' shadows do not show until a catcher is added by hand.
+- EEVEE has no shadow catchers. A shot rendered in EEVEE shows the plate, and the occlusion meshes and stencils still hide what stands behind them, but nothing casts a shadow on the plate and the occlusion matte is not applied. Use EEVEE to check motion and placement, and Cycles for the final render. The engine can be switched at any time without importing again.
 - An avatar whose model the take does not hold is skipped with a warning. A client does not upload the model of a restricted avatar.
 - A VRM whose license asks for confirmation does not import from a script. Such an avatar is skipped with a warning.
 - Bones are matched to the track's joints by name, and shape keys to its morph targets by name. A joint or morph target with no match is left unkeyed, and the import says how many.

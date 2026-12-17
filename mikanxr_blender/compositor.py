@@ -20,6 +20,10 @@ _ADDED_ABOVE = 0.75
 # The depth of a pixel that shows no occlusion mesh, the Depth pass's own value for nothing
 _NO_MESH_DEPTH = 1.0e10
 
+# What a shadow input reads when the engine has no Shadow Catcher pass, as EEVEE has none: a
+# plate multiplied by it is as it was
+_NO_SHADOW = (1.0, 1.0, 1.0, 1.0)
+
 # Added to the band about a mesh's outline when the nearest mesh depth is looked for, for a
 # label image smaller than the render
 _BAND_MARGIN_PX = 2
@@ -122,6 +126,8 @@ def _add_matte_branch(group, scene, render, matte: Matte):
     free.layer = matte.layer_name
 
     factor, base_shadow, free_shadow, shadow = _mix(nodes, "RGBA", (-600, -100), "Shadows Outside Removed")
+    base_shadow.default_value = _NO_SHADOW
+    free_shadow.default_value = _NO_SHADOW
     links.new(removed.outputs[0], factor)
     links.new(render.outputs["Shadow Catcher"], base_shadow)
     links.new(free.outputs["Shadow Catcher"], free_shadow)
@@ -173,6 +179,8 @@ def build_plate_composite(scene, clip, name: str = NODE_GROUP_NAME, matte: Matte
     the render's size, since a clip arrives at its own size and the render follows the
     scene's resolution percentage. The node group is the scene's own, for the user to grow.
 
+    EEVEE has no Shadow Catcher pass, so there the plate stays as it is, with no shadow on it.
+
     With a matte, the render and the shadow pass go through the matte's labels first.
     """
     base_layer = scene.view_layers[0]
@@ -211,6 +219,7 @@ def build_plate_composite(scene, clip, name: str = NODE_GROUP_NAME, matte: Matte
     factor, plate_in, shadow_in, result = _mix(nodes, "RGBA", (-300, 100), "Plate With Shadows")
     plate_in.node.blend_type = "MULTIPLY"
     factor.default_value = 1.0
+    shadow_in.default_value = _NO_SHADOW
 
     over = nodes.new("CompositorNodeAlphaOver")
     over.location = (0, 0)
