@@ -419,7 +419,27 @@ def _catcher_material():
         if shader is not None:
             shader.inputs["Base Color"].default_value = (0.5, 0.5, 0.5, 1.0)
             shader.inputs["Roughness"].default_value = 1.0
+    _hold_out_in_eevee(material.node_tree)
     return material
+
+
+def _hold_out_in_eevee(tree):
+    """Gives a catcher's material an output of EEVEE's own that cuts the mesh out of the render.
+
+    Only Cycles knows a shadow catcher. EEVEE would draw the mesh as an object like any other,
+    over the plate. Held out, it hides what stands behind it and lets the plate show.
+    """
+    outputs = [node for node in tree.nodes if node.bl_idname == "ShaderNodeOutputMaterial"]
+    if any(node.target == "EEVEE" for node in outputs):
+        return
+    for node in outputs:
+        node.target = "CYCLES"
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    output.location = (300, -300)
+    output.target = "EEVEE"
+    holdout = tree.nodes.new("ShaderNodeHoldout")
+    holdout.location = (100, -300)
+    tree.links.new(holdout.outputs[0], output.inputs["Surface"])
 
 
 def _import_gltf(collection, path, name: str, local_to_world, label: str):
